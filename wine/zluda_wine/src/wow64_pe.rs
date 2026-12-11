@@ -49,10 +49,22 @@ unsafe fn open_trace() -> usize {
     };
     if handle as isize == -1 { 0 } else { handle as usize }
 }
-fn now_us() -> u64 {
+pub(super) fn now_us() -> u64 {
     let (mut ticks, mut frequency) = (0i64, 0i64);
     unsafe { QueryPerformanceCounter(&mut ticks); QueryPerformanceFrequency(&mut frequency); }
     if frequency <= 0 { 0 } else { (ticks as u128 * 1_000_000 / frequency as u128) as u64 }
+}
+/// True when ZLUDA_WINE_CALL_LOG opened a call log for this process.
+pub(super) unsafe fn trace_open() -> bool { *TRACE.get_or_init(|| open_trace()) != 0 }
+/// Append raw text to the call log when ZLUDA_WINE_CALL_LOG is set. Returns true only when the whole
+/// text was written; false when tracing is off or WriteFile failed or wrote fewer bytes, so the caller
+/// can fall back explicitly instead of silently losing the line.
+pub(super) unsafe fn trace_text(text: &[u8]) -> bool {
+    let handle = *TRACE.get_or_init(|| open_trace());
+    if handle == 0 { return false; }
+    let mut written = 0u32;
+    let ok = WriteFile(handle as *mut c_void, text.as_ptr().cast(), text.len() as u32, &mut written, std::ptr::null_mut());
+    ok != 0 && written as usize == text.len()
 }
 pub(super) unsafe fn traced(name: &str, args: &[u32], body: impl FnOnce() -> i32) -> i32 {
     let handle = *TRACE.get_or_init(|| open_trace());
