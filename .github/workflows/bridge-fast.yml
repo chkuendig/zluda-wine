@@ -158,7 +158,7 @@ jobs:
             "$SDK" bash -euo pipefail -c '
               git config --global --add safe.directory "*"
               make -f /work/build/bridge-fast.mk SRCDIR="$PROTON_TREE" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 \
-                WINE_DEPENDS= WINE_x86_64_DEPENDS= .zluda-wine-build
+                WINE_DEPENDS= WINE_x86_64_DEPENDS= /work/build/.zluda-wine-build
             '
           echo "$(date +%s) bridge-built" >> /work/timings.tsv
       - name: Check sums
