@@ -128,7 +128,7 @@ jobs:
                 make "${args[@]}" .wine-x86_64-source
                 tar -C /work/build -xf /work/cache/wine-pieces.tar
               else
-                make "${args[@]}" bridge-wine-pieces
+                make "${args[@]}" .wine-wine-requests bridge-wine-pieces
                 tar -C /work/build -cf /work/cache/wine-pieces.tar src-wine/include obj-wine-x86_64/include \
                   obj-wine-x86_64/dlls/ntdll/ntdll.so obj-wine-x86_64/tools/winebuild/winebuild
               fi
