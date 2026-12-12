@@ -71,7 +71,6 @@ jobs:
           done
           mkdir -p "$(dirname "$PROTON_TREE")"
           mv Proton-ZLUDA zluda-wine zluda "$(dirname "$PROTON_TREE")"/
-          mv "$(dirname "$PROTON_TREE")"/Proton-ZLUDA "$PROTON_TREE"
           wine_commit=$(git -C "$PROTON_TREE" ls-tree HEAD wine | awk '{print $3}')
           wine_inputs=$(cd "$PROTON_TREE" && cat Makefile.in make/*.mk <(find patches/wine -name '*.patch' | sort | xargs cat) <<< "$SDK" | sha256sum | cut -c1-64)
           deps_inputs=$(cd "$PROTON_TREE" && cat make/zluda-deps.json make/zluda.py make/zluda-build.sh | sha256sum | cut -c1-64)
