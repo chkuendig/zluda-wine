@@ -8,6 +8,7 @@ use std::{ffi::{c_char, c_void, CStr, CString}, sync::{Mutex, OnceLock}};
 #[path = "wow64_modules.rs"] mod modules;
 #[path = "wow64_legacy.rs"] mod legacy;
 #[path = "wow64_ops.rs"] mod ops;
+#[path = "wow64_bokeh.rs"] mod bokeh;
 #[cfg(test)] #[path = "../tests/pci_parity.rs"] mod pci_tests;
 const POOL_BYTES: u32 = 512 * 1024 * 1024;
 const MAX_HANDLES: usize = 2048;
@@ -30,10 +31,13 @@ struct Handle {
 }
 #[derive(Clone, Copy, Default)]
 struct Allocation { offset: u32, bytes: u32, reserved: u32, owner: u32 }
-struct Context { native: usize, pool: u64, id: u32, refs: u32, ranges: [Allocation; MAX_ALLOCS] }
+struct Context {
+    native: usize, pool: u64, id: u32, refs: u32, ranges: [Allocation; MAX_ALLOCS],
+    bokeh: Option<bokeh::Alias>,
+}
 impl Default for Context {
     fn default() -> Self { Self { native: 0, pool: 0, id: 0, refs: 0,
-        ranges: [Allocation::default(); MAX_ALLOCS] } }
+        ranges: [Allocation::default(); MAX_ALLOCS], bokeh: None } }
 }
 struct State {
     ready: bool, generation: u32, handles: Vec<Handle>, contexts: Vec<Context>,
@@ -116,7 +120,11 @@ impl State {
         if previous != value { native("cuCtxPushCurrent_v2", &[value as u64])?; }
         self.active = Some(ctx);
         let mut result = Ok(());
-        if self.contexts[ctx].pool != 0 {
+        if let Some(alias) = self.contexts[ctx].bokeh.as_mut() {
+            result = alias.close();
+            if result.is_ok() { self.contexts[ctx].bokeh = None; }
+        }
+        if result.is_ok() && self.contexts[ctx].pool != 0 {
             result = native("cuMemFree_v2", &[self.contexts[ctx].pool]);
             if result.is_ok() { self.contexts[ctx].pool = 0; }
         }
@@ -214,6 +222,9 @@ impl State {
         if status == 0 { Ok(()) } else { Err(status) }
     }
     unsafe fn dispatch(&mut self, op: u32, a: &[u32; 16]) -> Answer {
+        if op == C32_BOKEH_IMPORT {
+            return self.import_bokeh(a);
+        }
         self.prepare()?;
         let x = a.map(u64::from);
         match op {

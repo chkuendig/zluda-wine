@@ -2,8 +2,9 @@
 //! Checked bounded memory, event, stream and texture operations.
 use super::*;
 
+#[derive(Clone, Copy)]
 #[repr(C)]
-struct ArrayDescriptor { width: usize, height: usize, format: u32, channels: u32 }
+pub(super) struct ArrayDescriptor { width: usize, height: usize, format: u32, channels: u32 }
 
 impl State {
     pub(super) fn stream(&self, id: u32) -> Result<usize, i32> {
@@ -192,7 +193,17 @@ impl State {
                 let span = (d.height-1).checked_mul(a[3] as usize).and_then(|n| n.checked_add(row))
                     .filter(|&n| n <= u32::MAX as usize).ok_or(INVALID)?;
                 let device = self.translate(a[2], span as u32)?;
-                native("cuTexRefSetAddress2D_v3", &[self.handles[h].native as u64, address(&d), device, a[3] as u64])
+                let texture = self.handles[h].native as u64;
+                if let Some(alias) = &mut self.context_mut().bokeh {
+                    if alias.bind(texture, a[2], a[3], row, span, &d, device)? {
+                        return Ok(());
+                    }
+                }
+                native("cuTexRefSetAddress2D_v3", &[texture, address(&d), device, a[3] as u64])?;
+                if let Some(alias) = &mut self.context_mut().bokeh {
+                    alias.unbound(texture);
+                }
+                Ok(())
             }
             C32_TEX_FORMAT | C32_TEX_FLAGS | C32_TEX_ADDRESS | C32_TEX_FILTER | C32_TEX_ADDRESS_MODE | C32_TEX_MIPMAP => {
                 let h = self.handle(a[0], 5).ok_or(INVALID_HANDLE)?;
@@ -219,12 +230,16 @@ impl State {
                         let address = if a[1] == 0 { 0 } else { self.translate(a[1], a[2].max(1))? };
                         let mut offset = 0usize;
                         native("cuTexRefSetAddress_v2", &[mutable(&mut offset), value, address, x[2]])?;
+                        if let Some(alias) = &mut self.context_mut().bokeh {
+                            alias.unbound(value);
+                        }
                         if offset > u32::MAX as usize { return Err(UNSUPPORTED); }
                         if a[3] != 0 { write32(a[3], offset as u32); }
                         Ok(())
                     }
                 }
             }
+            C32_BOKEH_COMPARE | C32_BOKEH_RETURN | C32_BOKEH_CLOSE => self.bokeh_operation(op, a),
             _ => self.dispatch_module(op, a),
         }
     }

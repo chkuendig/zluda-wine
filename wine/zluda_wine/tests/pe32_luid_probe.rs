@@ -72,7 +72,7 @@ unsafe fn invoke(out:*mut i8,node:*mut u32,device:i32)->i32 {
 }
 fn main(){unsafe{
     assert_eq!(std::mem::size_of::<usize>(),4);
-    assert_eq!(VERSION,8);assert_eq!(C32_RESERVED_59,59);
+    assert_eq!(VERSION,9);assert_eq!(C32_RESERVED_59,59);
     std::env::set_var("PROTON_ENABLE_ZLUDA","1");
     // The trace opens on the first traced export; this is a Windows path, so
     // the frontend uses CreateFileA rather than Wine's Unix-path conversion.
@@ -98,9 +98,9 @@ fn main(){unsafe{
     assert_eq!(value,0x12345678);
     SERVER_VERSION.store(VERSION,Ordering::Relaxed);
     for opcode in [C32_DEVICE_ATTR,C32_RESERVED_59] {
-        for version in [3,4,5,6,7] {
+        for version in [3,4,5,6,7,8] {
             let mut old=Call32::new(opcode,&[0xdeadbeef,50,0]);old.version=version;
-            assert!(!old.valid(),"v8 receiver must reject an old packet");
+            assert!(!old.valid(),"v9 receiver must reject an old packet");
             assert_eq!(zluda_wine_call((&mut old as *mut Call32).cast()),0xc000000du32 as i32);
             assert_eq!(old.result,801);
         }
