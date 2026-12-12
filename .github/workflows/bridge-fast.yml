@@ -132,7 +132,7 @@ jobs:
                   obj-wine-x86_64/dlls/ntdll/ntdll.so obj-wine-x86_64/tools/winebuild/winebuild
               fi
               # Stands in for the full Wine build that the Proton make would run first.
-              for stamp in source configure tools post-build build; do touch "/work/build/.wine-x86_64-$stamp"; done
+              touch /work/build/.wine-x86_64-build
             '
           ls -la /work/build/obj-wine-x86_64/dlls/ntdll/ntdll.so /work/build/obj-wine-x86_64/tools/winebuild/winebuild
           echo "$(date +%s) wine-pieces" >> /work/timings.tsv
@@ -156,7 +156,8 @@ jobs:
             -e CARGO_HOME -e CCACHE_DIR -e PROTON_TREE \
             "$SDK" bash -euo pipefail -c '
               git config --global --add safe.directory "*"
-              make -f /work/build/bridge-fast.mk SRCDIR="$PROTON_TREE" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 \
+              # -o: keep the stand-in stamp even when its full-build prerequisites are absent.
+              make -o /work/build/.wine-x86_64-build -f /work/build/bridge-fast.mk SRCDIR="$PROTON_TREE" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 \
                 WINE_DEPENDS= WINE_x86_64_DEPENDS= /work/build/.zluda-wine-build
             '
           echo "$(date +%s) bridge-built" >> /work/timings.tsv
