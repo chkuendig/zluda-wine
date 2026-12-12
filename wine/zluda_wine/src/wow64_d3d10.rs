@@ -78,6 +78,8 @@ static REGISTRY:Mutex<Registry>=Mutex::new(Registry{owner:0,bindings:Vec::new(),
 // API call, including its sync and all resources. It is not a frame counter.
 // n numbers a resource's map/unmap call; i is the registration index reported by
 // op=register together with the layout (w/h/tex).
+// ZLUDA_WINE_D3D10_QUERY_DIAG=1 adds query_us (End to first successful GetData)
+// and uses a 5 ms QPC budget for query retries without Sleep(1).
 mod timing {
     use super::*;
     use std::sync::atomic::{AtomicU32,AtomicUsize,Ordering::Relaxed};
@@ -97,8 +99,11 @@ mod timing {
                 self.index,self.bytes,self.pitch,self.flags,self.batch,self.call);
             if let Some(polls)=polls{
                 fields.push_str(&format!(" polls={} sleep_us={} spin_polls={} yield_polls={} yield_us={}",
-                    polls.count,polls.sleep_us,polls.fast_retries.min(SPIN_POLLS),
-                    polls.fast_retries.saturating_sub(SPIN_POLLS),polls.yield_us));
+                    polls.count,polls.sleep_us,u32::from(polls.fast_retries.min(SPIN_POLLS))+polls.query_spin,
+                    u32::from(polls.fast_retries.saturating_sub(SPIN_POLLS))+polls.query_yield,polls.yield_us));
+                if let Some(query_us)=polls.query_us {
+                    fields.push_str(&format!(" query_us={query_us}"));
+                }
             }
             line(start,if self.unmap{"unmap"}else{"map"},&fields);
         }}
@@ -136,6 +141,7 @@ mod timing {
 }
 const SPIN_POLLS: u8 = 8;
 const YIELD_POLLS: u8 = 16;
+const QUERY_BUDGET_US: u64 = 5_000;
 
 #[derive(Clone,Copy,Default)]
 struct PollStats {
@@ -143,6 +149,9 @@ struct PollStats {
     count: u32,
     sleep_us: u64,
     yield_us: u64,
+    query_us: Option<u64>,
+    query_spin: u32,
+    query_yield: u32,
 }
 
 impl PollStats {
@@ -154,10 +163,14 @@ impl PollStats {
         }
         // The caller drops the D3D multithread guard before retrying.
         let should_yield = self.fast_retries < SPIN_POLLS + YIELD_POLLS;
-        let delay = if should_yield { 0 } else { 1 };
         if should_yield {
             self.fast_retries += 1;
         }
+        self.pause(should_yield, timing);
+    }
+
+    unsafe fn pause(&mut self, should_yield: bool, timing: bool) {
+        let delay = if should_yield { 0 } else { 1 };
         let start = if timing { now_us() } else { 0 };
         Sleep(delay);
         if timing {
@@ -193,11 +206,50 @@ unsafe fn guarded<T>(r:&Resource,f:impl FnOnce()->T)->T{
     com::enter(r.multithread.0);let _exit=Exit(r.multithread.0);f()
 }
 unsafe fn wait(r:&Resource,t:timing::Leg)->Answer{
-    let start=now_us();let mut polls=PollStats::default();let result=drain(r,t.on,&mut polls);
+    let diagnostic = t.on && std::env::var_os("ZLUDA_WINE_D3D10_QUERY_DIAG").is_some_and(|v|v=="1");
+    let start=now_us();let mut polls=PollStats::default();let result=drain(r,t.on,diagnostic,&mut polls);
     t.phase_with_polls(if t.unmap{"publish_wait"}else{"gpu_wait"},start,Some(polls));result}
-unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats)->Answer{guarded(r,||{com::end(r.context.0,r.ready.0);com::flush(r.context.0);});
-    let start=GetTickCount64();loop{let hr=guarded(r,||com::data(r.context.0,r.ready.0));
-        if hr==0{return Ok(());}if hr!=1||GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}polls.pending(on);}}
+unsafe fn drain(r:&Resource,on:bool,diagnostic:bool,polls:&mut PollStats)->Answer {
+    let query_start = guarded(r, || {
+        let start = if diagnostic { now_us() } else { 0 };
+        com::end(r.context.0,r.ready.0);
+        com::flush(r.context.0);
+        start
+    });
+    let start = GetTickCount64();
+    let mut budget_available = query_start != 0;
+    loop {
+        let (hr, observed) = guarded(r, || {
+            let hr = com::data(r.context.0,r.ready.0);
+            (hr, if diagnostic { now_us() } else { 0 })
+        });
+        if hr == 0 {
+            polls.query_us = observed.checked_sub(query_start).filter(|_| query_start != 0);
+            return Ok(());
+        }
+        let elapsed_ms = GetTickCount64().wrapping_sub(start);
+        if hr != 1 || elapsed_ms >= 30000 {
+            return Err(UNKNOWN);
+        }
+        if !diagnostic {
+            polls.pending(on);
+            continue;
+        }
+        // Retry without a timer sleep until the QPC deadline. The coarse clock
+        // also bounds this path if QPC stalls. All pauses are outside the guard.
+        budget_available &= observed.checked_sub(query_start).is_some_and(|us| us < QUERY_BUDGET_US)
+            && elapsed_ms < 6;
+        if !budget_available {
+            polls.pause(false, on);
+        } else if polls.query_spin / 8 > polls.query_yield {
+            polls.query_yield += 1;
+            polls.pause(true, on);
+        } else {
+            polls.query_spin += 1;
+            std::hint::spin_loop();
+        }
+    }
+}
 unsafe fn transfer(r:&mut Resource,input:bool,t:timing::Leg)->Answer{
     let mut mapped=com::Mapped::default();let start=GetTickCount64();let map_start=now_us();let mut polls=PollStats::default();
     loop{let hr=guarded(r,||com::map(r.context.0,r.staging.0,input,&mut mapped));
