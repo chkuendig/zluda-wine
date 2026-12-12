@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! PE32 legacy D3D10 pointer exchange through DXVK's D3D11 staging objects.
-use crate::{d3d10_copy::{self,Layout},pe_sync::Mutex,wow64_pe::{call,traced},wow64_protocol::*};
+use crate::{d3d10_copy::{self,Layout},pe_sync::Mutex,wow64_pe::{call,now_us,trace_open,trace_text,traced},wow64_protocol::*};
 use std::ffi::c_void;
 type Answer<T=()> = Result<T,i32>;
 const UNKNOWN:i32=999;
 const ALREADY_MAPPED:i32=208;
 const NOT_MAPPED:i32=211;
-extern "system" {fn GetCurrentThreadId()->u32;fn GetTickCount64()->u64;fn Sleep(ms:u32);}
+extern "system" {fn GetCurrentThreadId()->u32;fn GetTickCount64()->u64;fn Sleep(ms:u32);
+    fn GetStdHandle(which:u32)->*mut c_void;
+    fn WriteFile(file:*mut c_void,data:*const c_void,bytes:u32,written:*mut u32,overlapped:*mut c_void)->i32;}
 
 pub(super) mod com {
     use super::*;
@@ -61,10 +63,124 @@ pub(super) mod com {
 }
 struct Binding {ctx:u32,device:com::Owned,thread:u32}
 struct Resource {identity:com::Owned,source:com::Owned,staging:com::Owned,context:com::Owned,
-    multithread:com::Owned,ready:com::Owned,ctx:u32,layout:Layout,allocation:u32,device:u32,
+    multithread:com::Owned,ready:com::Owned,ctx:u32,layout:Layout,allocation:u32,device:u32,index:u32,
     host:Vec<u8>,flags:u32,mapped:bool,poisoned:bool}
 struct Registry {owner:u32,bindings:Vec<Binding>,resources:Vec<Box<Resource>>}
 static REGISTRY:Mutex<Registry>=Mutex::new(Registry{owner:0,bindings:Vec::new(),resources:Vec::new()});
+// ZLUDA_WINE_INTEROP_TIMING=1 appends one line per relay leg to the ZLUDA_WINE_CALL_LOG file (stderr when
+// no call log is open), keeping the call-trace prefix `<us> <tid:x> <name>` with decimal microseconds.
+// Tools reading that file must skip rows named d3d10_timing, whose fields are not `r=`/`dt=` call fields:
+// `<us> <tid> d3d10_timing op=<map|unmap|sync|register> [i=<index>] ph=<phase>
+// dt=<us> b=<bytes> p=<pitch> [f=<flags>] [w=.. h=.. tex=..] [batch=<id>
+// [n=<call>]] [polls=<Sleep(1) count> sleep_us=<us> spin_polls=<count> yield_polls=<count> yield_us=<us>]`. Map phases: copy_in gpu_wait stage_map row_copy h2d; unmap
+// phases: d2h stage_map row_copy publish publish_wait (legs skipped by
+// READONLY/WRITE_DISCARD flags are absent). batch identifies each Map/Unmap
+// API call, including its sync and all resources. It is not a frame counter.
+// n numbers a resource's map/unmap call; i is the registration index reported by
+// op=register together with the layout (w/h/tex).
+mod timing {
+    use super::*;
+    use std::sync::atomic::{AtomicU32,AtomicUsize,Ordering::Relaxed};
+    static CALLS:AtomicU32=AtomicU32::new(0);
+    static BATCHES:AtomicU32=AtomicU32::new(0);
+    static NEXT:AtomicU32=AtomicU32::new(0);
+    static STDERR:AtomicUsize=AtomicUsize::new(0);
+    static LOST:AtomicU32=AtomicU32::new(0);
+    #[derive(Clone,Copy)] pub(super) struct Leg{pub on:bool,pub index:u32,pub unmap:bool,pub batch:u32,pub call:u32,
+        pub bytes:u32,pub pitch:u32,pub flags:u32}
+    impl Leg {
+        pub(super) fn phase(self,phase:&str,start:u64){self.phase_with_polls(phase,start,None);}
+        pub(super) fn phase_with_polls(self,phase:&str,start:u64,polls:Option<PollStats>){if self.on{
+            let dt=now_us().saturating_sub(start);
+            let mut fields=format!(
+                "i={} ph={phase} dt={dt} b={} p={} f={} batch={} n={}",
+                self.index,self.bytes,self.pitch,self.flags,self.batch,self.call);
+            if let Some(polls)=polls{
+                fields.push_str(&format!(" polls={} sleep_us={} spin_polls={} yield_polls={} yield_us={}",
+                    polls.count,polls.sleep_us,polls.spin_polls,polls.yield_polls,polls.yield_us));
+            }
+            line(start,if self.unmap{"unmap"}else{"map"},&fields);
+        }}
+    }
+    pub(super) fn next_index()->u32{NEXT.fetch_add(1,Relaxed)+1}
+    pub(super) fn call()->u32{CALLS.fetch_add(1,Relaxed)}
+    pub(super) fn batch()->u32{BATCHES.fetch_add(1,Relaxed)+1}
+    pub(super) fn sync(batch:u32,start:u64){
+        line(start,"sync",&format!("ph=ctx_sync dt={} batch={batch}",now_us().saturating_sub(start)));}
+    pub(super) fn registered(index:u32,layout:&Layout,start:u64){
+        line(start,"register",&format!("i={index} ph=register dt={} b={} p={} w={} h={} tex={}",
+            now_us().saturating_sub(start),layout.bytes,layout.pitch,layout.width,layout.height,
+            if layout.texture{1}else{0}));}
+    fn line(start:u64,op:&str,fields:&str){unsafe{
+        let text=format!("{start} {:x} d3d10_timing op={op} {fields}\n",GetCurrentThreadId());
+        // Same file and QPC clock as the call log (ZLUDA_WINE_CALL_LOG), so every leg is ordered against
+        // the cuLaunchGridAsync and Map/Unmap rows. If the log is open but the write fails or is short, the
+        // line falls back to stderr and LOST counts it; the next successful write reports `op=lost n=<count>`
+        // so a gap is visible in the log. With no call log open the line goes to stderr only.
+        if trace_open(){
+            if trace_text(text.as_bytes()){
+                let lost=LOST.swap(0,Relaxed);
+                if lost>0{let note=format!("{start} {:x} d3d10_timing op=lost n={lost}\n",GetCurrentThreadId());
+                    if !trace_text(note.as_bytes()){LOST.fetch_add(lost,Relaxed);}}
+                return;
+            }
+            LOST.fetch_add(1,Relaxed);
+        }
+        let handle=match STDERR.load(Relaxed){0=>{let handle=GetStdHandle(-12i32 as u32);
+            STDERR.store(if handle.is_null()||handle as isize==-1{usize::MAX}else{handle as usize},Relaxed);STDERR.load(Relaxed)}h=>h};
+        if handle!=usize::MAX{
+            let mut written=0;
+            WriteFile(handle as *mut c_void,text.as_ptr().cast(),text.len() as u32,&mut written,std::ptr::null_mut());
+        }}}
+}
+const SPIN_POLLS: u32 = 8;
+const YIELD_POLLS: u32 = 16;
+const QUERY_FAST_WAIT_US: u64 = 1_000;
+
+#[derive(Clone,Copy,Default)]
+struct PollStats {
+    spin_polls: u32,
+    yield_polls: u32,
+    count: u32,
+    sleep_us: u64,
+    yield_us: u64,
+}
+
+impl PollStats {
+    fn spin(&mut self) {
+        self.spin_polls += 1;
+        std::hint::spin_loop();
+    }
+
+    unsafe fn pending(&mut self, timing: bool) {
+        if self.spin_polls < SPIN_POLLS {
+            self.spin();
+            return;
+        }
+        self.pause(self.yield_polls < YIELD_POLLS, timing);
+    }
+
+    unsafe fn pause(&mut self, should_yield: bool, timing: bool) {
+        // The caller drops the D3D multithread guard before retrying.
+        let delay = if should_yield { 0 } else { 1 };
+        if should_yield {
+            self.yield_polls += 1;
+        }
+        let start = if timing { now_us() } else { 0 };
+        Sleep(delay);
+        if timing {
+            let elapsed = now_us().saturating_sub(start);
+            if should_yield {
+                self.yield_us += elapsed;
+            } else {
+                self.count += 1;
+                self.sleep_us += elapsed;
+            }
+        }
+    }
+}
+unsafe fn timed<T>(t:timing::Leg,phase:&str,body:impl FnOnce()->Answer<T>)->Answer<T>{
+    let start=now_us();let result=body();t.phase(phase,start);result}
 struct Lease;
 impl Lease {
     unsafe fn acquire()->Answer<Self>{let thread=GetCurrentThreadId();let start=GetTickCount64();loop{
@@ -84,21 +200,54 @@ unsafe fn guarded<T>(r:&Resource,f:impl FnOnce()->T)->T{
     struct Exit(usize);impl Drop for Exit{fn drop(&mut self){unsafe{com::leave(self.0);}}}
     com::enter(r.multithread.0);let _exit=Exit(r.multithread.0);f()
 }
-unsafe fn wait(r:&Resource)->Answer{guarded(r,||{com::end(r.context.0,r.ready.0);com::flush(r.context.0);});
-    let start=GetTickCount64();loop{let hr=guarded(r,||com::data(r.context.0,r.ready.0));
-        if hr==0{return Ok(());}if hr!=1||GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}Sleep(1);}}
-unsafe fn transfer(r:&mut Resource,input:bool)->Answer{
-    let mut mapped=com::Mapped::default();let start=GetTickCount64();
+unsafe fn wait(r:&Resource,t:timing::Leg)->Answer{
+    let start=now_us();let mut polls=PollStats::default();let result=drain(r,t.on,&mut polls);
+    t.phase_with_polls(if t.unmap{"publish_wait"}else{"gpu_wait"},start,Some(polls));result}
+unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats)->Answer {
+    let query_start = guarded(r, || {
+        let start = now_us();
+        com::end(r.context.0,r.ready.0);
+        com::flush(r.context.0);
+        start
+    });
+    let start = GetTickCount64();
+    let mut fast = query_start != 0;
+    loop {
+        let hr = guarded(r, || com::data(r.context.0,r.ready.0));
+        if hr == 0 {
+            return Ok(());
+        }
+        let elapsed_ms = GetTickCount64().wrapping_sub(start);
+        if hr != 1 || elapsed_ms >= 30000 {
+            return Err(UNKNOWN);
+        }
+        // Use the coarse clock as a backstop if QPC stalls. Once the budget
+        // expires, each pending poll uses Sleep(1) until the query completes.
+        fast = fast && elapsed_ms < 2
+            && now_us().checked_sub(query_start).is_some_and(|us| us < QUERY_FAST_WAIT_US);
+        if fast && polls.spin_polls / SPIN_POLLS <= polls.yield_polls {
+            polls.spin();
+        } else {
+            polls.pause(fast, on);
+        }
+    }
+}
+unsafe fn transfer(r:&mut Resource,input:bool,t:timing::Leg)->Answer{
+    let mut mapped=com::Mapped::default();let start=GetTickCount64();let map_start=now_us();let mut polls=PollStats::default();
     loop{let hr=guarded(r,||com::map(r.context.0,r.staging.0,input,&mut mapped));
         if hr as u32!=0x887a000a{if hr<0{return Err(UNKNOWN);}break;}
-        if GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}Sleep(1);
+        if GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}polls.pending(t.on);
     }
+    t.phase_with_polls("stage_map",map_start,Some(polls));
+    let copy_start=now_us();
     let copy=r.layout.copy(mapped.data,mapped.row as usize,&mut r.host,input);
+    t.phase("row_copy",copy_start);
     guarded(r,||com::unmap(r.context.0,r.staging.0));copy?;
-    if input{cuda(C32_HTOD,&[r.device,pointer(r.host.as_ptr()),r.layout.bytes])}else{Ok(())}
+    if input{timed(t,"h2d",||cuda(C32_HTOD,&[r.device,pointer(r.host.as_ptr()),r.layout.bytes]))}else{Ok(())}
 }
 unsafe fn register(resource:usize,flags:u32)->Answer{
     if resource==0{return Err(INVALID);}if flags!=0{return Err(if flags==1{UNSUPPORTED}else{INVALID});}
+    let on=crate::interop::timing();let start=now_us();
     let _lease=Lease::acquire()?;let ctx=current()?;let (expected,single_thread)=binding(ctx)?;
     let identity=com::query(resource,&com::IDENTITY)?;
     if REGISTRY.lock().resources.iter().any(|r|r.identity.0==identity.0){return Err(INVALID_HANDLE);}
@@ -121,8 +270,11 @@ unsafe fn register(resource:usize,flags:u32)->Answer{
     let bytes=layout.bytes.checked_add(alignment-1).ok_or(INVALID)?;let mut allocation=0;
     cuda(C32_ALLOC,&[pointer(&mut allocation),bytes,4])?;
     let device=d3d10_copy::align(allocation,alignment)?;
-    let r=Resource{identity,source,staging,context,multithread,ready,ctx,layout,allocation,device,host,flags:0,mapped:false,poisoned:false};
-    REGISTRY.lock().resources.push(Box::new(r));Ok(())
+    let index=timing::next_index();
+    let r=Resource{identity,source,staging,context,multithread,ready,ctx,layout,allocation,device,index,host,flags:0,mapped:false,poisoned:false};
+    REGISTRY.lock().resources.push(Box::new(r));
+    if on{timing::registered(index,&layout,start);}
+    Ok(())
 }
 unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
     if count==0{return Ok(());}if count>32||resources.is_null()||
@@ -131,13 +283,21 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
     for i in 0..count as usize{let r=find(std::ptr::read_unaligned(resources.add(i)) as usize,ctx)?;
         if found.contains(&r){return Err(INVALID_HANDLE);}let rref=&*r;
         if rref.poisoned{return Err(UNKNOWN);}if rref.mapped!=unmap{return Err(if unmap{NOT_MAPPED}else{ALREADY_MAPPED});}found.push(r);}
+    let on=crate::interop::timing();let batch=if on{timing::batch()}else{0};
+    let sync_start=now_us();
     cuda(C32_CTX_SYNC,&[])?;
-    for &p in &found{let r=&mut *p;let result=if unmap{
-        if d3d10_copy::output(r.flags){cuda(C32_DTOH,&[pointer(r.host.as_mut_ptr()),r.device,r.layout.bytes])
-            .and_then(|()|transfer(r,false)).and_then(|()|{guarded(r,||com::copy(r.context.0,r.source.0,r.staging.0));wait(r)})}else{Ok(())}
+    if on{timing::sync(batch,sync_start);}
+    for &p in &found{let r=&mut *p;
+        let t=timing::Leg{on,index:r.index,unmap,batch,call:if on{timing::call()}else{0},
+            bytes:r.layout.bytes,pitch:r.layout.pitch,flags:r.flags};
+        let result=if unmap{
+        if d3d10_copy::output(r.flags){timed(t,"d2h",||cuda(C32_DTOH,&[pointer(r.host.as_mut_ptr()),r.device,r.layout.bytes]))
+            .and_then(|()|transfer(r,false,t))
+            .and_then(|()|timed(t,"publish",||{guarded(r,||com::copy(r.context.0,r.source.0,r.staging.0));Ok(())}))
+            .and_then(|()|wait(r,t))}else{Ok(())}
     }else{
-        if d3d10_copy::input(r.flags){guarded(r,||com::copy(r.context.0,r.staging.0,r.source.0));}
-        wait(r).and_then(|()|if d3d10_copy::input(r.flags){transfer(r,true)}else{Ok(())})
+        if d3d10_copy::input(r.flags){let _=timed(t,"copy_in",||{guarded(r,||com::copy(r.context.0,r.staging.0,r.source.0));Ok(())});}
+        wait(r,t).and_then(|()|if d3d10_copy::input(r.flags){transfer(r,true,t)}else{Ok(())})
     };if let Err(e)=result{for &p in &found{(*p).poisoned=true;}return Err(e);}}
     for p in found{(*p).mapped=!unmap;}Ok(())
 }
@@ -160,7 +320,9 @@ unsafe fn set_flags(resource:usize,flags:u32)->Answer{
 }
 unsafe fn unregister(resource:usize)->Answer{
     let _lease=Lease::acquire()?;let ctx=current()?;let r=find(resource,ctx)?;
-    if (*r).mapped{return Err(ALREADY_MAPPED);}cuda(C32_CTX_SYNC,&[])?;
+    if (*r).mapped{return Err(ALREADY_MAPPED);}let on=crate::interop::timing();let start=now_us();
+    cuda(C32_CTX_SYNC,&[])?;
+    if on{timing::sync(timing::batch(),start);}
     cuda(C32_FREE,&[(*r).allocation])?;
     let removed={let mut s=REGISTRY.lock();let i=s.resources.iter().position(|p|std::ptr::eq(&**p,r)).ok_or(INVALID_HANDLE)?;s.resources.swap_remove(i)};
     drop(removed);Ok(())
