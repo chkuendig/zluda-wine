@@ -70,7 +70,8 @@ jobs:
             [[ $ref =~ ^[0-9a-f]{40}$ ]] || { echo "refs must be full commit SHAs" >&2; exit 1; }
           done
           mkdir -p "$(dirname "$PROTON_TREE")"
-          mv Proton-ZLUDA zluda-wine zluda "$(dirname "$PROTON_TREE")"/
+          mv Proton-ZLUDA "$PROTON_TREE"
+          mv zluda-wine zluda "$PROTON_TREE"/
           wine_commit=$(git -C "$PROTON_TREE" ls-tree HEAD wine | awk '{print $3}')
           wine_inputs=$(cd "$PROTON_TREE" && cat Makefile.in make/*.mk <(find patches/wine -name '*.patch' | sort | xargs cat) <<< "$SDK" | sha256sum | cut -c1-64)
           deps_inputs=$(cd "$PROTON_TREE" && cat make/zluda-deps.json make/zluda.py make/zluda-build.sh | sha256sum | cut -c1-64)
@@ -142,12 +143,6 @@ jobs:
         with:
           path: /work/cache/wine-pieces.tar
           key: ${{ steps.keys.outputs.wine_key }}
-      - name: Save dependency cache
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: /work/build/zluda-deps
-          key: ${{ steps.keys.outputs.deps_key }}
       - name: Build the bridge
         run: |
           set -euo pipefail
@@ -161,6 +156,12 @@ jobs:
                 WINE_DEPENDS= WINE_x86_64_DEPENDS= /work/build/.zluda-wine-build
             '
           echo "$(date +%s) bridge-built" >> /work/timings.tsv
+      - name: Save dependency cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /work/build/zluda-deps
+          key: ${{ steps.keys.outputs.deps_key }}
       - name: Check sums
         run: |
           cd /work/build/obj-zluda-wine/artifacts
