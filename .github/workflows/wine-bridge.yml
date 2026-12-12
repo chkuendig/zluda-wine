@@ -6,6 +6,13 @@ on:
     paths: ['wine/**', '.github/workflows/wine-bridge.yml']
   pull_request:
   workflow_dispatch:
+    inputs:
+      zluda_wine_ref:
+        description: Optional zluda-wine commit (full SHA); with both other refs also builds the bridge only
+      proton_ref:
+        description: Proton-ZLUDA commit (full SHA) for the bridge-only build
+      zluda_ref:
+        description: ZLUDA backend commit (full SHA) for the bridge-only build
 
 permissions:
   contents: read
@@ -101,3 +108,10 @@ jobs:
         run: |
           python3 wine/zluda_wine/tools/import_native_dark.py --check
           python wine/zluda_wine/tests/run_pe32_luid.py
+  bridge:
+    if: github.event_name == 'workflow_dispatch' && inputs.zluda_wine_ref != '' && inputs.proton_ref != '' && inputs.zluda_ref != ''
+    uses: ./.github/workflows/bridge-fast.yml
+    with:
+      zluda_wine_ref: ${{ inputs.zluda_wine_ref }}
+      proton_ref: ${{ inputs.proton_ref }}
+      zluda_ref: ${{ inputs.zluda_ref }}

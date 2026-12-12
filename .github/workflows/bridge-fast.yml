@@ -2,18 +2,22 @@ name: Build Wine bridge only
 # Builds the PE64/PE32/Unix64 bridge the way "Build Proton with ZLUDA" does, but
 # only configures Wine and builds the few pieces the bridge consumes. Paths, SDK
 # image and make arguments mirror the Proton build step of chkuendig/Proton-ZLUDA.
+# Called by wine-bridge.yml: GitHub dispatches only workflows on the default branch.
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       zluda_wine_ref:
         description: zluda-wine commit (full SHA)
         required: true
+        type: string
       proton_ref:
         description: Proton-ZLUDA commit with the Wine pin, patches and make scripts (full SHA)
         required: true
+        type: string
       zluda_ref:
         description: ZLUDA backend commit (full SHA)
         required: true
+        type: string
 permissions:
   contents: read
 concurrency:
