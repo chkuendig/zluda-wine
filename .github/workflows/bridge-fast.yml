@@ -1,0 +1,178 @@
+name: Build Wine bridge only
+# Builds the PE64/PE32/Unix64 bridge the way "Build Proton with ZLUDA" does, but
+# only configures Wine and builds the few pieces the bridge consumes. Paths, SDK
+# image and make arguments mirror the Proton build step of chkuendig/Proton-ZLUDA.
+on:
+  workflow_dispatch:
+    inputs:
+      zluda_wine_ref:
+        description: zluda-wine commit (full SHA)
+        required: true
+      proton_ref:
+        description: Proton-ZLUDA commit with the Wine pin, patches and make scripts (full SHA)
+        required: true
+      zluda_ref:
+        description: ZLUDA backend commit (full SHA)
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: bridge-fast-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SDK: registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64@sha256:97526b794ce1a9bed5f891084462260b3a02399569f7438a3a57b5a253001db9
+      GIT_LFS_SKIP_SMUDGE: '1'
+      CARGO_HOME: /work/cargo
+      CCACHE_DIR: /work/ccache
+      # The Proton build compiles from this path; keep it so embedded paths match.
+      PROTON_TREE: /home/runner/work/Proton-ZLUDA/Proton-ZLUDA
+    steps:
+      - name: Make room before checkout and SDK pull
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache /usr/local/share/boost
+          docker image prune --all --force
+          sudo mkdir -p /work
+          sudo chown "$USER:$USER" /work
+          mkdir -p /work/build /work/cache
+          echo "$(date +%s) start" >> /work/timings.tsv
+          df -h / /work
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: chkuendig/zluda-wine
+          ref: ${{ inputs.zluda_wine_ref }}
+          path: zluda-wine
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: chkuendig/Proton-ZLUDA
+          ref: ${{ inputs.proton_ref }}
+          path: Proton-ZLUDA
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: chkuendig/ZLUDA
+          ref: ${{ inputs.zluda_ref }}
+          path: zluda
+          persist-credentials: false
+      - name: Assemble the Proton tree and name the caches
+        id: keys
+        run: |
+          set -euo pipefail
+          for ref in "${{ inputs.zluda_wine_ref }}" "${{ inputs.proton_ref }}" "${{ inputs.zluda_ref }}"; do
+            [[ $ref =~ ^[0-9a-f]{40}$ ]] || { echo "refs must be full commit SHAs" >&2; exit 1; }
+          done
+          mkdir -p "$(dirname "$PROTON_TREE")"
+          mv Proton-ZLUDA zluda-wine zluda "$(dirname "$PROTON_TREE")"/
+          mv "$(dirname "$PROTON_TREE")"/Proton-ZLUDA "$PROTON_TREE"
+          wine_commit=$(git -C "$PROTON_TREE" ls-tree HEAD wine | awk '{print $3}')
+          wine_inputs=$(cd "$PROTON_TREE" && cat Makefile.in make/*.mk <(find patches/wine -name '*.patch' | sort | xargs cat) <<< "$SDK" | sha256sum | cut -c1-64)
+          deps_inputs=$(cd "$PROTON_TREE" && cat make/zluda-deps.json make/zluda.py make/zluda-build.sh | sha256sum | cut -c1-64)
+          {
+            echo "wine_commit=$wine_commit"
+            echo "wine_key=bridge-wine-pieces-v1-$wine_commit-$wine_inputs"
+            echo "deps_key=bridge-zluda-deps-v1-$deps_inputs"
+          } >> "$GITHUB_OUTPUT"
+          echo "$(date +%s) checked-out" >> /work/timings.tsv
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: wine-cache
+        with:
+          path: /work/cache/wine-pieces.tar
+          key: ${{ steps.keys.outputs.wine_key }}
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: deps-cache
+        with:
+          path: /work/build/zluda-deps
+          key: ${{ steps.keys.outputs.deps_key }}
+      - name: Fetch the pinned Wine commit
+        if: steps.wine-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          url=$(git -C "$PROTON_TREE" config -f .gitmodules --get submodule.wine.url)
+          git init -q "$PROTON_TREE/wine"
+          git -C "$PROTON_TREE/wine" remote add origin "$url"
+          git -C "$PROTON_TREE/wine" fetch -q --depth=1 origin "${{ steps.keys.outputs.wine_commit }}"
+          git -C "$PROTON_TREE/wine" checkout -q --detach FETCH_HEAD
+      - name: Pull SDK
+        run: |
+          docker pull "$SDK"
+          echo "$(date +%s) sdk-pulled" >> /work/timings.tsv
+      - name: Build or restore the Wine pieces
+        env:
+          CACHE_HIT: ${{ steps.wine-cache.outputs.cache-hit == 'true' }}
+        run: |
+          set -euo pipefail
+          cat > /work/build/bridge-fast.mk <<'MAKE'
+          # Proton's make rules plus one target for the Wine pieces the bridge consumes.
+          include $(PROTON_TREE)/Makefile.in
+
+          .PHONY: bridge-wine-pieces
+          bridge-wine-pieces: $(OBJ)/.wine-x86_64-tools
+          	+cd "$(WINE_x86_64_OBJ)" && headers=$$(sed -n 's/^all://p' Makefile | tr ' ' '\n' | grep '^include/.*\.h$$' || true) && \
+          	  env $(WINE_x86_64_ENV) $(MAKE) dlls/ntdll/ntdll.so $$headers
+          MAKE
+          docker run --rm --memory=10g --cpus=3 \
+            -v "$PROTON_TREE:$PROTON_TREE" -v /work:/work -w /work/build \
+            -e CARGO_HOME -e CCACHE_DIR -e PROTON_TREE -e CACHE_HIT \
+            "$SDK" bash -euo pipefail -c '
+              git config --global --add safe.directory "*"
+              ccache --max-size=4G
+              args=(-f /work/build/bridge-fast.mk SRCDIR="$PROTON_TREE" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 WINE_DEPENDS= WINE_x86_64_DEPENDS=)
+              if [[ $CACHE_HIT == true ]]; then
+                make "${args[@]}" .wine-x86_64-source
+                tar -C /work/build -xf /work/cache/wine-pieces.tar
+              else
+                make "${args[@]}" bridge-wine-pieces
+                tar -C /work/build -cf /work/cache/wine-pieces.tar src-wine/include obj-wine-x86_64/include \
+                  obj-wine-x86_64/dlls/ntdll/ntdll.so obj-wine-x86_64/tools/winebuild/winebuild
+              fi
+              # Stands in for the full Wine build that the Proton make would run first.
+              for stamp in source configure tools post-build build; do touch "/work/build/.wine-x86_64-$stamp"; done
+            '
+          ls -la /work/build/obj-wine-x86_64/dlls/ntdll/ntdll.so /work/build/obj-wine-x86_64/tools/winebuild/winebuild
+          echo "$(date +%s) wine-pieces" >> /work/timings.tsv
+      - name: Save Wine pieces cache
+        if: steps.wine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /work/cache/wine-pieces.tar
+          key: ${{ steps.keys.outputs.wine_key }}
+      - name: Save dependency cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /work/build/zluda-deps
+          key: ${{ steps.keys.outputs.deps_key }}
+      - name: Build the bridge
+        run: |
+          set -euo pipefail
+          docker run --rm --memory=10g --cpus=3 \
+            -v "$PROTON_TREE:$PROTON_TREE" -v /work:/work -w /work/build \
+            -e CARGO_HOME -e CCACHE_DIR -e PROTON_TREE \
+            "$SDK" bash -euo pipefail -c '
+              git config --global --add safe.directory "*"
+              make -f /work/build/bridge-fast.mk SRCDIR="$PROTON_TREE" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 \
+                WINE_DEPENDS= WINE_x86_64_DEPENDS= .zluda-wine-build
+            '
+          echo "$(date +%s) bridge-built" >> /work/timings.tsv
+      - name: Check sums
+        run: |
+          cd /work/build/obj-zluda-wine/artifacts
+          sha256sum -c SHA256SUMS
+          sha256sum x86_64-windows/nvcuda.dll i386-windows/nvcuda.dll x86_64-unix/nvcuda.so
+          cp /work/build/zluda-wine-sdk/ABI-RECEIPT.json /work/build/obj-zluda-wine/WINE-ABI.json /work/timings.tsv .
+          {
+            echo '```'
+            cat SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload bridge
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bridge-${{ inputs.zluda_wine_ref }}
+          path: /work/build/obj-zluda-wine/artifacts/
+          if-no-files-found: error
+          retention-days: 14
