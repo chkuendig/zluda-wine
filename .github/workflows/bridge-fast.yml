@@ -164,10 +164,11 @@ jobs:
           key: ${{ steps.keys.outputs.deps_key }}
       - name: Check sums
         run: |
-          cd /work/build/obj-zluda-wine/artifacts
+          mkdir -p /work/bridge-out
+          cp -r /work/build/obj-zluda-wine/artifacts/. /work/bridge-out/
+          cp /work/build/zluda-wine-sdk/ABI-RECEIPT.json /work/build/obj-zluda-wine/WINE-ABI.json /work/timings.tsv /work/bridge-out/
+          cd /work/bridge-out
           sha256sum -c SHA256SUMS
-          sha256sum x86_64-windows/nvcuda.dll i386-windows/nvcuda.dll x86_64-unix/nvcuda.so
-          cp /work/build/zluda-wine-sdk/ABI-RECEIPT.json /work/build/obj-zluda-wine/WINE-ABI.json /work/timings.tsv .
           {
             echo '```'
             cat SHA256SUMS
@@ -177,6 +178,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bridge-${{ inputs.zluda_wine_ref }}
-          path: /work/build/obj-zluda-wine/artifacts/
+          path: /work/bridge-out/
           if-no-files-found: error
           retention-days: 14
