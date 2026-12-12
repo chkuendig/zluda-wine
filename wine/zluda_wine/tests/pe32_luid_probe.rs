@@ -74,6 +74,16 @@ fn main(){unsafe{
     assert_eq!(std::mem::size_of::<usize>(),4);
     assert_eq!(VERSION,8);assert_eq!(C32_RESERVED_59,59);
     std::env::set_var("PROTON_ENABLE_ZLUDA","1");
+    if let Some(mode) = std::env::args().nth(1) {
+        assert_eq!(wow64_pe::DllMain(std::ptr::null_mut(),1,std::ptr::null_mut()),1);
+        match mode.as_str() {
+            "ceiling" => d3d10_fixture::ceiling("8190", "1", true),
+            "ceiling-other-title" => d3d10_fixture::ceiling("208650", "1", false),
+            "ceiling-disabled" => d3d10_fixture::ceiling("8190", "0", false),
+            _ => panic!("unknown PE32 test mode {mode}"),
+        }
+        return;
+    }
     // The trace opens on the first traced export; this is a Windows path, so
     // the frontend uses CreateFileA rather than Wine's Unix-path conversion.
     let trace=std::env::temp_dir().join(format!("zluda-pe32-calls-{}",std::process::id()));

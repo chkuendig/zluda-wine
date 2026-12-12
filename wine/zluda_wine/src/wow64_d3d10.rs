@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! PE32 legacy D3D10 pointer exchange through DXVK's D3D11 staging objects.
-use crate::{d3d10_copy::{self,Layout},pe_sync::Mutex,wow64_pe::{call,now_us,trace_open,trace_text,traced},wow64_protocol::*};
+use crate::{d3d10_copy::{self,Layout},pe_sync::{Mutex,Once},wow64_pe::{call,now_us,trace_open,trace_text,traced},wow64_protocol::*};
 use std::ffi::c_void;
 type Answer<T=()> = Result<T,i32>;
 const UNKNOWN:i32=999;
@@ -200,6 +200,23 @@ unsafe fn guarded<T>(r:&Resource,f:impl FnOnce()->T)->T{
     struct Exit(usize);impl Drop for Exit{fn drop(&mut self){unsafe{com::leave(self.0);}}}
     com::enter(r.multithread.0);let _exit=Exit(r.multithread.0);f()
 }
+fn ceiling_diagnostic() -> bool {
+    static ENABLED: Once<bool> = Once::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("SteamAppId").is_some_and(|value| value == "8190")
+            && std::env::var_os("ZLUDA_WINE_D3D10_NO_WAIT_DIAG").is_some_and(|value| value == "1")
+    })
+}
+unsafe fn wait_or_submit(r: &Resource, t: timing::Leg, ceiling: bool) -> Answer {
+    if ceiling {
+        // Keep the queue submission. This diagnostic intentionally leaves the
+        // event wait out of the frame path, so effects may use stale data.
+        guarded(r, || com::flush(r.context.0));
+        Ok(())
+    } else {
+        wait(r, t)
+    }
+}
 unsafe fn wait(r:&Resource,t:timing::Leg)->Answer{
     let start=now_us();let mut polls=PollStats::default();let result=drain(r,t.on,&mut polls);
     t.phase_with_polls(if t.unmap{"publish_wait"}else{"gpu_wait"},start,Some(polls));result}
@@ -284,9 +301,12 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
         if found.contains(&r){return Err(INVALID_HANDLE);}let rref=&*r;
         if rref.poisoned{return Err(UNKNOWN);}if rref.mapped!=unmap{return Err(if unmap{NOT_MAPPED}else{ALREADY_MAPPED});}found.push(r);}
     let on=crate::interop::timing();let batch=if on{timing::batch()}else{0};
-    let sync_start=now_us();
-    cuda(C32_CTX_SYNC,&[])?;
-    if on{timing::sync(batch,sync_start);}
+    let ceiling = ceiling_diagnostic();
+    if unmap || !ceiling {
+        let sync_start=now_us();
+        cuda(C32_CTX_SYNC,&[])?;
+        if on{timing::sync(batch,sync_start);}
+    }
     for &p in &found{let r=&mut *p;
         let t=timing::Leg{on,index:r.index,unmap,batch,call:if on{timing::call()}else{0},
             bytes:r.layout.bytes,pitch:r.layout.pitch,flags:r.flags};
@@ -294,10 +314,10 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
         if d3d10_copy::output(r.flags){timed(t,"d2h",||cuda(C32_DTOH,&[pointer(r.host.as_mut_ptr()),r.device,r.layout.bytes]))
             .and_then(|()|transfer(r,false,t))
             .and_then(|()|timed(t,"publish",||{guarded(r,||com::copy(r.context.0,r.source.0,r.staging.0));Ok(())}))
-            .and_then(|()|wait(r,t))}else{Ok(())}
+            .and_then(|()|wait_or_submit(r,t,ceiling))}else{Ok(())}
     }else{
         if d3d10_copy::input(r.flags){let _=timed(t,"copy_in",||{guarded(r,||com::copy(r.context.0,r.staging.0,r.source.0));Ok(())});}
-        wait(r,t).and_then(|()|if d3d10_copy::input(r.flags){transfer(r,true,t)}else{Ok(())})
+        wait_or_submit(r,t,ceiling).and_then(|()|if d3d10_copy::input(r.flags){transfer(r,true,t)}else{Ok(())})
     };if let Err(e)=result{for &p in &found{(*p).poisoned=true;}return Err(e);}}
     for p in found{(*p).mapped=!unmap;}Ok(())
 }

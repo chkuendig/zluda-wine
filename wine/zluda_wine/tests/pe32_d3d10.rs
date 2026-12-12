@@ -23,6 +23,8 @@ static POLL:AtomicU32=AtomicU32::new(0);
 const DELAYED_POLLS:u32=25;
 static MAP_DELAY:AtomicU32=AtomicU32::new(DELAYED_POLLS);
 static DATA_ERROR:AtomicU32=AtomicU32::new(0);
+static EVENTS:Mutex<Vec<&'static str>>=Mutex::new(Vec::new());
+fn event(name: &'static str) { EVENTS.lock().unwrap().push(name); }
 fn fixture()->&'static Fixture{FIXTURE.get_or_init(||unsafe{
     let mut table=vec![0usize;112];
     for (slot,f) in [(0,query as *const ()),(2,release as *const ()),(3,get_device as *const ()),
@@ -79,8 +81,8 @@ unsafe extern "system" fn leave(_:usize){assert_eq!(DEPTH.fetch_sub(1,Relaxed),1
 fn guarded(){assert_eq!(DEPTH.load(Relaxed),if FLAGS.load(Relaxed)&1==0{1}else{0});}
 unsafe extern "system" fn copy(_:usize,dst:usize,src:usize){guarded();let mut i=IMAGES.lock().unwrap();
     match (kind(dst),kind(src)){
-        (2,1)=>{i.stage=i.texture;COPY_IN.fetch_add(1,Relaxed);}
-        (1,2)=>{i.texture=i.stage;COPY_OUT.fetch_add(1,Relaxed);}
+        (2,1)=>{event("copy-in");i.stage=i.texture;COPY_IN.fetch_add(1,Relaxed);}
+        (1,2)=>{event("copy-out");i.texture=i.stage;COPY_OUT.fetch_add(1,Relaxed);}
         (7,6)=>i.bstage=i.buffer,(6,7)=>i.buffer=i.bstage,_=>panic!("wrong resource copy"),
     }
 }
@@ -88,20 +90,24 @@ unsafe extern "system" fn map(_:usize,resource:usize,sub:u32,mode:u32,flags:u32,
     guarded();assert_eq!(sub,0);assert!(mode==1||mode==2);assert_eq!(flags,0x100000);
     assert_eq!(POLL.load(Relaxed),0,"staging map before query readiness");
     if MAP_DELAY.fetch_update(Relaxed,Relaxed,|n|n.checked_sub(1)).is_ok(){
+        event("staging-busy");
         return 0x887a000au32 as i32;
     }
+    event("staging-ready");
     let mut images=IMAGES.lock().unwrap();let (data,row)=match kind(resource){2=>(images.stage.as_mut_ptr(),4),7=>(images.bstage.as_mut_ptr(),0),_=>panic!("not staging")};
     out.write(com::Mapped{data,row,depth:0});0
 }
-unsafe extern "system" fn unmap(_:usize,_:usize,sub:u32){guarded();assert_eq!(sub,0);}
+unsafe extern "system" fn unmap(_:usize,_:usize,sub:u32){guarded();assert_eq!(sub,0);event("staging-unmap");}
 unsafe extern "system" fn end(_:usize,_:usize){
     guarded();
+    event("end");
     // Delay the first query and staging map past the spin and yield budgets.
     POLL.store(if MAP_DELAY.load(Relaxed)>0{DELAYED_POLLS}else{1},Relaxed);
 }
-unsafe extern "system" fn flush(_:usize){guarded();}
+unsafe extern "system" fn flush(_:usize){guarded();event("flush");}
 unsafe extern "system" fn data(_:usize,_:usize,out:*mut c_void,bytes:u32,flags:u32)->i32{
     guarded();assert!(out.is_null());assert_eq!((bytes,flags),(0,1));
+    event("get-data");
     if DATA_ERROR.swap(0,Relaxed)!=0{return 0x887a0005u32 as i32;}
     i32::from(POLL.fetch_update(Relaxed,Relaxed,|n|n.checked_sub(1)).is_ok())
 }
@@ -113,9 +119,9 @@ pub unsafe fn submit(c:&Call32)->Option<i32>{
             let mut gpu=GPU.lock().unwrap();gpu.resize((p+a[1]) as usize,0x77);ptr::<u32>(a[0]).write(p);Some(0)}
         C32_FREE=>{assert_eq!(DEPTH.load(Relaxed),0);FREES.fetch_add(1,Relaxed);Some(0)}
         C32_HTOD|C32_DTOH=>{assert_eq!(DEPTH.load(Relaxed),0);let mut g=GPU.lock().unwrap();
-            if c.opcode==C32_HTOD{g[a[0] as usize..(a[0]+a[2]) as usize].copy_from_slice(std::slice::from_raw_parts(ptr(a[1]),a[2] as usize));}
-            else{std::ptr::copy_nonoverlapping(g.as_ptr().add(a[1] as usize),ptr(a[0]),a[2] as usize);}Some(0)}
-        C32_CTX_SYNC=>{assert_eq!(DEPTH.load(Relaxed),0);Some(0)}
+            if c.opcode==C32_HTOD{event("h2d");g[a[0] as usize..(a[0]+a[2]) as usize].copy_from_slice(std::slice::from_raw_parts(ptr(a[1]),a[2] as usize));}
+            else{event("d2h");std::ptr::copy_nonoverlapping(g.as_ptr().add(a[1] as usize),ptr(a[0]),a[2] as usize);}Some(0)}
+        C32_CTX_SYNC=>{assert_eq!(DEPTH.load(Relaxed),0);event("context-sync");Some(0)}
         C32_CTX_DESTROY=>{CTX.store(0,Relaxed);Some(0)}
         _=>None,
     }
@@ -124,6 +130,40 @@ unsafe fn map_one(resource:usize,unmap:bool)->i32{
     let mut p=resource as *mut c_void;raw(if unmap{api::cuD3D10UnmapResources as *const ()}else{api::cuD3D10MapResources as *const ()},&[1,pointer(&mut p)])
 }
 unsafe fn pointer_of(resource:usize)->u32{let mut p=0;assert_eq!(raw(api::cuD3D10ResourceGetMappedPointer as *const (),&[pointer(&mut p),resource as u32,0]),0);p}
+pub unsafe fn ceiling(app_id: &str, requested: &str, enabled: bool) {
+    std::env::set_var("ZLUDA_WINE_INTEROP", "1");
+    std::env::set_var("SteamAppId", app_id);
+    std::env::set_var("ZLUDA_WINE_D3D10_NO_WAIT_DIAG", requested);
+    let mut context = 0u32;
+    let mut ordinal = -1i32;
+    assert_eq!(raw(api::cuD3D10CtxCreate as *const (),
+        &[pointer(&mut context), pointer(&mut ordinal), 4, device() as u32]), 0);
+    let texture = fixture().objects[1];
+    assert_eq!(raw(api::cuD3D10RegisterResource as *const (), &[texture as u32, 0]), 0);
+    EVENTS.lock().unwrap().clear();
+    MAP_DELAY.store(2, Relaxed);
+    assert_eq!(map_one(texture, false), 0);
+    let p = pointer_of(texture) as usize;
+    {
+        let mut bytes = GPU.lock().unwrap();
+        assert_eq!(bytes[p], 1);
+        bytes[p] = 0x52;
+    }
+    assert_eq!(map_one(texture, true), 0);
+    assert_eq!(IMAGES.lock().unwrap().texture, [0x52, 2, 0xa5, 0xa5, 3, 4, 0xa5, 0xa5]);
+    let events = std::mem::take(&mut *EVENTS.lock().unwrap());
+    if enabled {
+        assert_eq!(events, ["copy-in", "flush", "staging-busy", "staging-busy", "staging-ready",
+            "staging-unmap", "h2d", "context-sync", "d2h", "staging-ready", "staging-unmap", "copy-out", "flush"]);
+    } else {
+        assert_eq!(events.iter().filter(|event| **event == "context-sync").count(), 2);
+        assert_eq!(events.iter().filter(|event| **event == "end").count(), 2);
+        assert!(events.contains(&"get-data"));
+    }
+    assert_eq!(raw(api::cuD3D10UnregisterResource as *const (), &[texture as u32]), 0);
+    assert_eq!(raw(api::cuCtxDestroy_v2 as *const (), &[context]), 0);
+    println!("PE32 D3D10 ceiling PASS app={app_id} requested={requested} enabled={enabled}");
+}
 unsafe fn registration_none_roundtrips(){
     let frees=FREES.load(Relaxed);
     for (resource,texture,name) in [(fixture().objects[1],true,"Texture2D"),(fixture().objects[6],false,"Buffer")]{
