@@ -17,5 +17,5 @@ binary=target_dir/'pe32-luid-probe.exe'
 subprocess.run(['rustup','run','1.99.0','rustc','--edition=2021','--target',target,
                 '-C','opt-level=1',str(crate/'tests/pe32_luid_probe.rs'),'-o',str(binary)],env=environment,check=True)
 subprocess.run([str(binary)],check=True)
-for mode in ('ceiling', 'ceiling-other-title', 'ceiling-disabled'):
+for mode in ('ceiling', 'ceiling-full', 'ceiling-other-title', 'ceiling-disabled'):
     subprocess.run([str(binary), mode],check=True)

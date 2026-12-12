@@ -78,6 +78,7 @@ fn main(){unsafe{
         assert_eq!(wow64_pe::DllMain(std::ptr::null_mut(),1,std::ptr::null_mut()),1);
         match mode.as_str() {
             "ceiling" => d3d10_fixture::ceiling("8190", "1", true),
+            "ceiling-full" => d3d10_fixture::ceiling("8190", "2", true),
             "ceiling-other-title" => d3d10_fixture::ceiling("208650", "1", false),
             "ceiling-disabled" => d3d10_fixture::ceiling("8190", "0", false),
             _ => panic!("unknown PE32 test mode {mode}"),

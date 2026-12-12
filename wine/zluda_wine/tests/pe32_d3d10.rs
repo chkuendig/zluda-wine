@@ -134,12 +134,49 @@ pub unsafe fn ceiling(app_id: &str, requested: &str, enabled: bool) {
     std::env::set_var("ZLUDA_WINE_INTEROP", "1");
     std::env::set_var("SteamAppId", app_id);
     std::env::set_var("ZLUDA_WINE_D3D10_NO_WAIT_DIAG", requested);
+    let receipt = std::env::temp_dir().join(format!("zluda-ceiling-{}.txt", std::process::id()));
+    assert!(!receipt.exists());
+    std::env::set_var("ZLUDA_WINE_D3D10_CEILING_LOG", &receipt);
     let mut context = 0u32;
     let mut ordinal = -1i32;
     assert_eq!(raw(api::cuD3D10CtxCreate as *const (),
         &[pointer(&mut context), pointer(&mut ordinal), 4, device() as u32]), 0);
     let texture = fixture().objects[1];
     assert_eq!(raw(api::cuD3D10RegisterResource as *const (), &[texture as u32, 0]), 0);
+    if enabled && requested == "2" {
+        MAP_DELAY.store(0, Relaxed);
+        for _ in 0..120 {
+            EVENTS.lock().unwrap().clear();
+            assert_eq!(map_one(texture, false), 0);
+            assert_eq!(map_one(texture, true), 0);
+            let events = EVENTS.lock().unwrap();
+            assert!(events.contains(&"h2d") && events.contains(&"d2h") && events.contains(&"get-data"));
+            assert!(!receipt.exists());
+        }
+        EVENTS.lock().unwrap().clear();
+        assert_eq!(map_one(texture, false), 0);
+        assert_eq!(map_one(texture, false), 208);
+        let p = pointer_of(texture) as usize;
+        {
+            let mut bytes = GPU.lock().unwrap();
+            assert_eq!(bytes[p], 1);
+            bytes[p] = 0x52;
+        }
+        assert_eq!(map_one(texture, true), 0);
+        assert_eq!(map_one(texture, true), 211);
+        assert_eq!(map_one(texture, false), 0);
+        assert_eq!(GPU.lock().unwrap()[p], 0x52, "full skip keeps the old CUDA allocation");
+        assert_eq!(map_one(texture, true), 0);
+        assert_eq!(IMAGES.lock().unwrap().texture, [1, 2, 0xa5, 0xa5, 3, 4, 0xa5, 0xa5]);
+        assert!(EVENTS.lock().unwrap().is_empty(), "full skip invoked the transfer path");
+        assert_eq!(raw(api::cuD3D10UnregisterResource as *const (), &[texture as u32]), 0);
+        assert_eq!(raw(api::cuCtxDestroy_v2 as *const (), &[context]), 0);
+        assert_eq!(std::fs::read_to_string(&receipt).unwrap(),
+                   "JC2_CEILING mode=full resource=1 warm_cycles=120 bytes=512\n");
+        std::fs::remove_file(&receipt).unwrap();
+        println!("PE32 D3D10 ceiling PASS app={app_id} mode=full warm_cycles=120");
+        return;
+    }
     EVENTS.lock().unwrap().clear();
     MAP_DELAY.store(2, Relaxed);
     assert_eq!(map_one(texture, false), 0);
@@ -162,6 +199,13 @@ pub unsafe fn ceiling(app_id: &str, requested: &str, enabled: bool) {
     }
     assert_eq!(raw(api::cuD3D10UnregisterResource as *const (), &[texture as u32]), 0);
     assert_eq!(raw(api::cuCtxDestroy_v2 as *const (), &[context]), 0);
+    if enabled {
+        assert_eq!(std::fs::read_to_string(&receipt).unwrap(),
+                   "JC2_CEILING mode=partial resource=1 warm_cycles=0 bytes=512\n");
+        std::fs::remove_file(&receipt).unwrap();
+    } else {
+        assert!(!receipt.exists());
+    }
     println!("PE32 D3D10 ceiling PASS app={app_id} requested={requested} enabled={enabled}");
 }
 unsafe fn registration_none_roundtrips(){

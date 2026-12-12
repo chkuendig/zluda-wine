@@ -64,7 +64,7 @@ pub(super) mod com {
 struct Binding {ctx:u32,device:com::Owned,thread:u32}
 struct Resource {identity:com::Owned,source:com::Owned,staging:com::Owned,context:com::Owned,
     multithread:com::Owned,ready:com::Owned,ctx:u32,layout:Layout,allocation:u32,device:u32,index:u32,
-    host:Vec<u8>,flags:u32,mapped:bool,poisoned:bool}
+    host:Vec<u8>,flags:u32,mapped:bool,poisoned:bool,normal_cycles:u32,ceiling_logged:bool}
 struct Registry {owner:u32,bindings:Vec<Binding>,resources:Vec<Box<Resource>>}
 static REGISTRY:Mutex<Registry>=Mutex::new(Registry{owner:0,bindings:Vec::new(),resources:Vec::new()});
 // ZLUDA_WINE_INTEROP_TIMING=1 appends one line per relay leg to the ZLUDA_WINE_CALL_LOG file (stderr when
@@ -200,12 +200,39 @@ unsafe fn guarded<T>(r:&Resource,f:impl FnOnce()->T)->T{
     struct Exit(usize);impl Drop for Exit{fn drop(&mut self){unsafe{com::leave(self.0);}}}
     com::enter(r.multithread.0);let _exit=Exit(r.multithread.0);f()
 }
-fn ceiling_diagnostic() -> bool {
-    static ENABLED: Once<bool> = Once::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("SteamAppId").is_some_and(|value| value == "8190")
-            && std::env::var_os("ZLUDA_WINE_D3D10_NO_WAIT_DIAG").is_some_and(|value| value == "1")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ceiling { Off, Partial, Full }
+const NORMAL_WARMUP_CYCLES: u32 = 120;
+
+fn ceiling_diagnostic() -> Ceiling {
+    static MODE: Once<Ceiling> = Once::new();
+    *MODE.get_or_init(|| {
+        if !std::env::var_os("SteamAppId").is_some_and(|value| value == "8190") {
+            return Ceiling::Off;
+        }
+        match std::env::var("ZLUDA_WINE_D3D10_NO_WAIT_DIAG").as_deref() {
+            Ok("1") => Ceiling::Partial,
+            Ok("2") => Ceiling::Full,
+            _ => Ceiling::Off,
+        }
     })
+}
+fn skip_entire_exchange(r: &Resource, mode: Ceiling) -> bool {
+    mode == Ceiling::Full && r.normal_cycles == NORMAL_WARMUP_CYCLES
+}
+fn record_ceiling(r: &mut Resource, mode: Ceiling) -> Answer {
+    use std::io::Write;
+    if r.ceiling_logged || (mode != Ceiling::Partial && !skip_entire_exchange(r, mode)) {
+        return Ok(());
+    }
+    let path = std::env::var_os("ZLUDA_WINE_D3D10_CEILING_LOG").ok_or(INVALID)?;
+    let label = if mode == Ceiling::Partial { "partial" } else { "full" };
+    let mut receipt = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|_| UNKNOWN)?;
+    let line = format!("JC2_CEILING mode={label} resource={} warm_cycles={} bytes={}\n",
+                       r.index, r.normal_cycles, r.layout.bytes);
+    receipt.write_all(line.as_bytes()).map_err(|_| UNKNOWN)?;
+    r.ceiling_logged = true;
+    Ok(())
 }
 unsafe fn wait_or_submit(r: &Resource, t: timing::Leg, ceiling: bool) -> Answer {
     if ceiling {
@@ -288,7 +315,8 @@ unsafe fn register(resource:usize,flags:u32)->Answer{
     cuda(C32_ALLOC,&[pointer(&mut allocation),bytes,4])?;
     let device=d3d10_copy::align(allocation,alignment)?;
     let index=timing::next_index();
-    let r=Resource{identity,source,staging,context,multithread,ready,ctx,layout,allocation,device,index,host,flags:0,mapped:false,poisoned:false};
+    let r=Resource{identity,source,staging,context,multithread,ready,ctx,layout,allocation,device,index,host,
+        flags:0,mapped:false,poisoned:false,normal_cycles:0,ceiling_logged:false};
     REGISTRY.lock().resources.push(Box::new(r));
     if on{timing::registered(index,&layout,start);}
     Ok(())
@@ -302,24 +330,37 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
         if rref.poisoned{return Err(UNKNOWN);}if rref.mapped!=unmap{return Err(if unmap{NOT_MAPPED}else{ALREADY_MAPPED});}found.push(r);}
     let on=crate::interop::timing();let batch=if on{timing::batch()}else{0};
     let ceiling = ceiling_diagnostic();
-    if unmap || !ceiling {
+    let partial = ceiling == Ceiling::Partial;
+    if !unmap && ceiling != Ceiling::Off {
+        for &p in &found { record_ceiling(&mut *p, ceiling)?; }
+    }
+    let any_exchange = ceiling != Ceiling::Full || found.iter().any(|&p| !skip_entire_exchange(&*p, ceiling));
+    if any_exchange && (unmap || !partial) {
         let sync_start=now_us();
         cuda(C32_CTX_SYNC,&[])?;
         if on{timing::sync(batch,sync_start);}
     }
     for &p in &found{let r=&mut *p;
+        if skip_entire_exchange(r, ceiling) { continue; }
         let t=timing::Leg{on,index:r.index,unmap,batch,call:if on{timing::call()}else{0},
             bytes:r.layout.bytes,pitch:r.layout.pitch,flags:r.flags};
         let result=if unmap{
         if d3d10_copy::output(r.flags){timed(t,"d2h",||cuda(C32_DTOH,&[pointer(r.host.as_mut_ptr()),r.device,r.layout.bytes]))
             .and_then(|()|transfer(r,false,t))
             .and_then(|()|timed(t,"publish",||{guarded(r,||com::copy(r.context.0,r.source.0,r.staging.0));Ok(())}))
-            .and_then(|()|wait_or_submit(r,t,ceiling))}else{Ok(())}
+            .and_then(|()|wait_or_submit(r,t,partial))}else{Ok(())}
     }else{
         if d3d10_copy::input(r.flags){let _=timed(t,"copy_in",||{guarded(r,||com::copy(r.context.0,r.staging.0,r.source.0));Ok(())});}
-        wait_or_submit(r,t,ceiling).and_then(|()|if d3d10_copy::input(r.flags){transfer(r,true,t)}else{Ok(())})
+        wait_or_submit(r,t,partial).and_then(|()|if d3d10_copy::input(r.flags){transfer(r,true,t)}else{Ok(())})
     };if let Err(e)=result{for &p in &found{(*p).poisoned=true;}return Err(e);}}
-    for p in found{(*p).mapped=!unmap;}Ok(())
+    for p in found {
+        let r = &mut *p;
+        if unmap && ceiling == Ceiling::Full && r.normal_cycles < NORMAL_WARMUP_CYCLES {
+            r.normal_cycles += 1;
+        }
+        r.mapped = !unmap;
+    }
+    Ok(())
 }
 unsafe fn property(resource:usize,sub:u32,kind:u32,out:[*mut u32;3])->Answer{
     let _lease=Lease::acquire()?;let r=&*find(resource,current()?)?;
