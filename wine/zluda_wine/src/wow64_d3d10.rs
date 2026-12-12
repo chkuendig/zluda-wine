@@ -225,11 +225,7 @@ unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats)->Answer {
         // expires, each pending poll uses Sleep(1) until the query completes.
         fast = fast && elapsed_ms < 2
             && now_us().checked_sub(query_start).is_some_and(|us| us < QUERY_FAST_WAIT_US);
-        if fast && polls.spin_polls / SPIN_POLLS <= polls.yield_polls {
-            polls.spin();
-        } else {
-            polls.pause(fast, on);
-        }
+        polls.pause(fast, on);
     }
 }
 unsafe fn transfer(r:&mut Resource,input:bool,t:timing::Leg)->Answer{
