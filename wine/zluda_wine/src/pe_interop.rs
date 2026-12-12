@@ -4,10 +4,10 @@
 use crate::{cuda::*,unixlib,d3d11 as com};
 #[cfg(windows)] use crate::{pe_platform as os,pe_wrappers::{raw,available},pe_callbacks};
 #[cfg(not(windows))] use crate::interop_tests::{os,raw,available,callbacks as pe_callbacks};
-use std::{ffi::c_void,cell::UnsafeCell,sync::atomic::{AtomicBool,Ordering}};
-use crate::pe_sync::Mutex;
+use std::{ffi::c_void,cell::UnsafeCell,sync::atomic::{AtomicBool,AtomicUsize,Ordering}};
+use crate::pe_sync::{Mutex,Once};
 #[derive(Default)]
-struct Resource {texture:usize,staging:usize,context:usize,multithread:usize,ready:usize,identity:usize,cuda:usize,array:usize,pixels:usize,width:u32,height:u32,event:usize,mapped:bool,pending:bool,poisoned:bool,primed:bool,flags:u32}
+struct Resource {texture:usize,staging:usize,context:usize,multithread:usize,ready:usize,identity:usize,cuda:usize,array:usize,pixels:usize,width:u32,height:u32,event:usize,mapped:bool,pending:bool,poisoned:bool,primed:bool,flags:u32,ceiling_id:usize,normal_cycles:u16,ceiling_logged:bool}
 struct Node {next:usize,data:UnsafeCell<Resource>}
 struct State {head:usize,owner:Option<usize>}
 static REGISTRY:Mutex<State>=Mutex::new(State{head:0,owner:None});
@@ -25,6 +25,34 @@ impl Lease {
     }
 }
 impl Drop for Lease {fn drop(&mut self){REGISTRY.lock().owner=None;}}
+// Knight-only diagnostic. Warm the normal relay before leaving its data stale.
+const WARM_CYCLES: u16 = 120;
+static CEILING_IDS: AtomicUsize = AtomicUsize::new(1);
+
+fn ceiling_enabled() -> bool {
+    static ENABLED: Once<bool> = Once::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("SteamAppId").is_some_and(|id| id == "208650")
+            && std::env::var_os("ZLUDA_WINE_D3D11_NO_WAIT_DIAG").is_some_and(|mode| mode == "2")
+    })
+}
+
+fn skip_exchange(t: &Resource) -> bool {
+    t.ceiling_id != 0 && t.normal_cycles == WARM_CYCLES
+}
+
+fn ceiling_receipt(t: &Resource, event: &str) -> CUresult {
+    use std::io::Write;
+    let path = std::env::var_os("ZLUDA_WINE_D3D11_CEILING_LOG").ok_or(CUerror::INVALID_VALUE)?;
+    let epoch_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| CUerror::UNKNOWN)?.as_nanos();
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)
+        .map_err(|_| CUerror::UNKNOWN)?;
+    writeln!(log, "KNIGHT_CEILING mode=full event={event} pid={} epoch_ns={epoch_ns} resource={} warm_cycles={} width={} height={} flags={}",
+             std::process::id(), t.ceiling_id, t.normal_cycles, t.width, t.height, t.flags)
+        .map_err(|_| CUerror::UNKNOWN)
+}
+
 unsafe fn lookup(s:&State,handle:usize)->*mut Node {let mut n=s.head;while n!=0 {if n==handle{return n as *mut Node;}n=(*(n as *const Node)).next;}std::ptr::null_mut()}
 unsafe fn find(handle:CUgraphicsResource)->*mut Node {lookup(&REGISTRY.lock(),handle as usize)}
 unsafe fn value(node:*mut Node)->&'static mut Resource {&mut *(*node).data.get()}
@@ -70,6 +98,15 @@ pub unsafe extern "system" fn cuGraphicsD3D11RegisterResource(out:*mut CUgraphic
     let duplicate={let state=REGISTRY.lock();let mut p=state.head;let mut duplicate=false;while p!=0{if value(p as *mut Node).identity==t.identity{duplicate=true;break;}p=(*(p as *const Node)).next;}duplicate};
     if duplicate {let r=raw("cuArrayDestroy",&[t.array as u64]);cleanup(&t);return r.and(Err(CUerror::INVALID_HANDLE));}
     let node=std::alloc::alloc(std::alloc::Layout::new::<Node>()).cast::<Node>();if node.is_null(){let _=raw("cuArrayDestroy",&[t.array as u64]);cleanup(&t);return Err(CUerror::OUT_OF_MEMORY);}
+    if ceiling_enabled() {
+        t.ceiling_id = CEILING_IDS.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = ceiling_receipt(&t, "register") {
+            std::alloc::dealloc(node.cast(), std::alloc::Layout::new::<Node>());
+            let released = raw("cuArrayDestroy", &[t.array as u64]);
+            cleanup(&t);
+            return released.and(Err(error));
+        }
+    }
     let mut state=REGISTRY.lock();node.write(Node{next:state.head,data:UnsafeCell::new(t)});state.head=node as usize;ACTIVE.store(true,Ordering::Release);*out=node.cast();Ok(())
 }
 unsafe fn protected<T>(t:&Resource,f:impl FnOnce()->T)->T {com::enter(t.multithread);let r=f();com::leave(t.multithread);r}
@@ -96,7 +133,7 @@ unsafe fn upload(t:&mut Resource,stream:CUstream,ptsz:bool)->CUresult {
     if r.is_ok(){t.pending=true;}else if synchronize(stream,ptsz).is_err(){t.poisoned=true;}r
 }
 unsafe fn publish(t:&Resource)->CUresult {let mapped=stage(t,false)?;let row=t.width as usize*16;for y in 0..t.height as usize{std::ptr::copy_nonoverlapping((t.pixels as *const u8).add(y*row),mapped.data.add(y*mapped.row as usize),row);}unstage(t);snapshot(t,false);Ok(())}
-fn needs_input(t:&Resource)->bool {t.flags!=2 || !t.primed}
+fn needs_input(t:&Resource)->bool {!skip_exchange(t) && (t.flags!=2 || !t.primed)}
 unsafe fn last(count:u32,handles:*mut CUgraphicsResource,i:u32)->bool {let t=value(find(*handles.add(i as usize)));if !needs_input(t){return false;}for j in i+1..count{let u=value(find(*handles.add(j as usize)));if needs_input(u) && t.context==u.context{return false;}}true}
 unsafe fn wait_batch(count:u32,handles:*mut CUgraphicsResource)->CUresult {
     for i in 0..count {if last(count,handles,i){let t=value(find(*handles.add(i as usize)));protected(t,||com::end(t.context,t.ready));protected(t,||com::flush(t.context));}}
@@ -112,9 +149,22 @@ unsafe fn batch(count:u32,handles:*mut CUgraphicsResource,stream:CUstream,unmap:
     Some((||{
         let _lease=Lease::acquire()?;
         for i in 0..count {let handle=*handles.add(i as usize);for j in 0..i{if *handles.add(j as usize)==handle{return Err(CUerror::INVALID_VALUE);}}
-            let node=find(handle);if node.is_null(){return Err(CUerror::INVALID_HANDLE);}let t=value(node);current(t)?;drain(t)?;if t.mapped!=unmap{return Err(if unmap{CUerror::NOT_MAPPED}else{CUerror::ALREADY_MAPPED});}
+            let node=find(handle);if node.is_null(){return Err(CUerror::INVALID_HANDLE);}let t=value(node);current(t)?;
+            if skip_exchange(t) {
+                // A completed normal Unmap has drained staging. A violated
+                // invariant cannot cause a hidden wait inside the ceiling arm.
+                if t.poisoned || t.pending {return Err(CUerror::UNKNOWN);}
+            }else{drain(t)?;}
+            if t.mapped!=unmap{return Err(if unmap{CUerror::NOT_MAPPED}else{CUerror::ALREADY_MAPPED});}
         }
         if !unmap {
+            for i in 0..count {
+                let t = value(find(*handles.add(i as usize)));
+                if skip_exchange(t) && !t.ceiling_logged {
+                    ceiling_receipt(t, "activate")?;
+                    t.ceiling_logged = true;
+                }
+            }
             if (0..count).any(|i|needs_input(value(find(*handles.add(i as usize))))) {
                 synchronize(stream,ptsz)?;
                 for i in 0..count {let t=value(find(*handles.add(i as usize)));if needs_input(t){snapshot(t,true);}}
@@ -123,12 +173,19 @@ unsafe fn batch(count:u32,handles:*mut CUgraphicsResource,stream:CUstream,unmap:
                     if let Err(e)=upload(t,stream,ptsz){for j in 0..i{let _=drain(value(find(*handles.add(j as usize))));}return Err(e);}t.primed=true;
                 }
             }
-        }else {
-            let mut queued=Ok(());for i in 0..count {let t=value(find(*handles.add(i as usize)));if t.flags!=1{queued=transfer(t,stream,ptsz,false);if queued.is_err(){break;}}}
+        }else if (0..count).any(|i| !skip_exchange(value(find(*handles.add(i as usize))))) {
+            let mut queued=Ok(());for i in 0..count {let t=value(find(*handles.add(i as usize)));if !skip_exchange(t) && t.flags!=1{queued=transfer(t,stream,ptsz,false);if queued.is_err(){break;}}}
             let drained=synchronize(stream,ptsz);if drained.is_err(){for i in 0..count{value(find(*handles.add(i as usize))).poisoned=true;}}queued?;drained?;
-            for i in 0..count{let t=value(find(*handles.add(i as usize)));if t.flags!=1{publish(t)?;}}
+            for i in 0..count{let t=value(find(*handles.add(i as usize)));if !skip_exchange(t) && t.flags!=1{publish(t)?;}}
         }
-        for i in 0..count{value(find(*handles.add(i as usize))).mapped=!unmap;}Ok(())
+        for i in 0..count {
+            let t = value(find(*handles.add(i as usize)));
+            if unmap && t.ceiling_id != 0 && t.normal_cycles < WARM_CYCLES {
+                t.normal_cycles += 1;
+            }
+            t.mapped = !unmap;
+        }
+        Ok(())
     })())
 }
 macro_rules! batches {($name:ident,$unmap:expr,$ptsz:expr)=>{#[no_mangle] pub unsafe extern "system" fn $name(count:u32,handles:*mut CUgraphicsResource,stream:CUstream)->CUresult {batch(count,handles,stream,$unmap,$ptsz).unwrap_or_else(||raw(stringify!($name),&[u64::from(count),unixlib::pack(handles),unixlib::pack(stream)]))}};}

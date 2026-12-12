@@ -9,6 +9,7 @@ pub mod os {
 }
 pub mod callbacks {pub fn inside()->bool{false}}
 static CALLS:AtomicUsize=AtomicUsize::new(0);
+static COM_SECTIONS:AtomicUsize=AtomicUsize::new(0);
 static DEPTH:AtomicUsize=AtomicUsize::new(0);
 static PROTECTED:AtomicUsize=AtomicUsize::new(0);
 #[repr(C)] struct Object {table:*const usize,refs:AtomicUsize}
@@ -47,7 +48,7 @@ unsafe extern "win64" fn texture(_: *mut c_void,d:*const com::Description,initia
 unsafe extern "win64" fn ready(_: *mut c_void,d:*const com::Query,out:*mut usize)->i32{assert_eq!(((*d).kind,(*d).misc),(0,0));*out=objects()[5];retain(*out);0}
 unsafe extern "win64" fn protect(_: *mut c_void,enabled:i32)->i32{assert_eq!(enabled,1);PROTECTED.store(1,Relaxed);0}
 unsafe extern "win64" fn protected(_: *mut c_void)->i32{PROTECTED.load(Relaxed) as i32}
-unsafe extern "win64" fn enter(_: *mut c_void){assert_eq!(DEPTH.fetch_add(1,Relaxed),0);}
+unsafe extern "win64" fn enter(_: *mut c_void){COM_SECTIONS.fetch_add(1,Relaxed);assert_eq!(DEPTH.fetch_add(1,Relaxed),0);}
 unsafe extern "win64" fn leave(_: *mut c_void){assert_eq!(DEPTH.fetch_sub(1,Relaxed),1);}
 unsafe extern "win64" fn copy(_: *mut c_void,dst:*mut c_void,src:*mut c_void){
     assert_eq!(DEPTH.load(Relaxed),1);let mut p=IMAGES.lock().unwrap();
@@ -117,3 +118,80 @@ fn d3d11_opt_in_off_on_off_preserves_stubs_and_copies(){unsafe{
     assert_eq!(DEPTH.load(Relaxed),0);
     match old{Some(v)=>std::env::set_var("ZLUDA_WINE_INTEROP",v),None=>std::env::remove_var("ZLUDA_WINE_INTEROP")}
 }}
+
+#[test]
+fn knight_ceiling_warms_then_skips_only_for_knight() {
+    const CHILD: &str = "ZLUDA_WINE_KNIGHT_CEILING_TEST_CHILD";
+    const RECEIPT: &str = "ZLUDA_WINE_D3D11_CEILING_LOG";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let log = std::path::PathBuf::from(std::env::var_os(RECEIPT).unwrap());
+        let stream = CUstream(std::ptr::null_mut());
+        let mut handle = std::ptr::null_mut();
+        unsafe {
+            api::cuGraphicsD3D11RegisterResource(&mut handle, objects()[1] as *mut _, 0).unwrap();
+            for cycle in 0..120 {
+                let input = cycle as u8;
+                IMAGES.lock().unwrap().texture[0] = input;
+                api::cuGraphicsMapResources(1, &mut handle, stream).unwrap();
+                assert_eq!(IMAGES.lock().unwrap().cuda[0], input);
+                IMAGES.lock().unwrap().cuda[0] = input + 1;
+                api::cuGraphicsUnmapResources(1, &mut handle, stream).unwrap();
+                assert_eq!(IMAGES.lock().unwrap().texture[0], input + 1);
+            }
+
+            let raw_calls = CALLS.load(Relaxed);
+            let com_sections = COM_SECTIONS.load(Relaxed);
+            IMAGES.lock().unwrap().texture[0] = 250;
+            api::cuGraphicsMapResources_ptsz(1, &mut handle, stream).unwrap();
+            let mut array = std::ptr::null_mut();
+            api::cuGraphicsSubResourceGetMappedArray(&mut array, handle, 0, 0).unwrap();
+            assert_eq!(array as usize, 0x30);
+            assert_eq!(IMAGES.lock().unwrap().cuda[0], if mode == "full" { 120 } else { 250 });
+            IMAGES.lock().unwrap().cuda[0] = 251;
+            api::cuGraphicsUnmapResources_ptsz(1, &mut handle, stream).unwrap();
+
+            if mode == "full" {
+                assert_eq!(CALLS.load(Relaxed) - raw_calls, 3); // Only context validation.
+                assert_eq!(COM_SECTIONS.load(Relaxed), com_sections);
+                assert_eq!(IMAGES.lock().unwrap().texture[0], 250);
+                assert_eq!(api::cuGraphicsUnmapResources(1, &mut handle, stream), Err(CUerror::NOT_MAPPED));
+                let receipt = std::fs::read_to_string(log).unwrap();
+                let rows: Vec<_> = receipt.lines().collect();
+                assert_eq!(rows.len(), 2);
+                assert!(rows[0].starts_with("KNIGHT_CEILING mode=full event=register "));
+                assert!(rows[0].contains("resource=1 warm_cycles=0 width=2 height=1"));
+                assert!(rows[1].starts_with("KNIGHT_CEILING mode=full event=activate "));
+                assert!(rows[1].contains("resource=1 warm_cycles=120 width=2 height=1"));
+            } else {
+                assert!(CALLS.load(Relaxed) - raw_calls > 3);
+                assert!(COM_SECTIONS.load(Relaxed) > com_sections);
+                assert_eq!(IMAGES.lock().unwrap().texture[0], 251);
+                assert!(!log.exists());
+            }
+            api::cuGraphicsUnregisterResource(handle).unwrap();
+            for &object in objects() {
+                assert_eq!((*(object as *const Object)).refs.load(Relaxed), 1);
+            }
+        }
+        return;
+    }
+
+    let executable = std::env::current_exe().unwrap();
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let name = format!("{module}::knight_ceiling_warms_then_skips_only_for_knight");
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    for (mode, app, switch) in [("full", "208650", "2"), ("wrong-app", "8190", "2"),
+                                ("switch-off", "208650", "0")] {
+        let log = std::env::temp_dir().join(format!("zluda-knight-ceiling-{}-{nonce}-{mode}.log", std::process::id()));
+        let result = std::process::Command::new(&executable)
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, mode).env(RECEIPT, &log)
+            .env("SteamAppId", app).env("ZLUDA_WINE_D3D11_NO_WAIT_DIAG", switch)
+            .env("ZLUDA_WINE_INTEROP", "1").output().unwrap();
+        if log.exists() { std::fs::remove_file(log).unwrap(); }
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success() && stdout.contains("1 passed"), "{mode}: {stdout}
+{stderr}");
+    }
+}
