@@ -91,7 +91,6 @@ jobs:
           path: /work/build/zluda-deps
           key: ${{ steps.keys.outputs.deps_key }}
       - name: Fetch the pinned Wine commit
-        if: steps.wine-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           url=$(git -C "$PROTON_TREE" config -f .gitmodules --get submodule.wine.url)
