@@ -22,6 +22,8 @@ jobs:
       ZLUDA_WINE_DECLARATIONS_ONLY: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 3b8b7273c8f7a0300c75d6a95ef784e8d1f5e1c2
       - name: Checkout ZLUDA declarations
         uses: actions/checkout@v4
         with:
@@ -82,6 +84,8 @@ jobs:
       - name: Preserve the pinned source byte identities
         run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+        with:
+          ref: 3b8b7273c8f7a0300c75d6a95ef784e8d1f5e1c2
       - name: Checkout ZLUDA declarations
         uses: actions/checkout@v4
         with:
@@ -101,3 +105,9 @@ jobs:
         run: |
           python3 wine/zluda_wine/tools/import_native_dark.py --check
           python wine/zluda_wine/tests/run_pe32_luid.py
+  bridge:
+    uses: ./.github/workflows/bridge-fast.yml
+    with:
+      zluda_wine_ref: '3b8b7273c8f7a0300c75d6a95ef784e8d1f5e1c2'
+      proton_ref: '0bce1d615df9dbf174137383735c02ec2dfa83e0'
+      zluda_ref: '19d666b08a6e5766e0853613570191f0bad2be8e'
