@@ -37,8 +37,12 @@ jobs:
     steps:
       - name: Make room before checkout and SDK pull
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache /usr/local/share/boost
-          docker image prune --all --force
+          df -h /
+          # Same cleanup as the Proton build, but only when the runner image leaves little room.
+          if [ "$(df --output=avail -B1 / | tail -1)" -lt 30000000000 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache /usr/local/share/boost
+            docker image prune --all --force
+          fi
           sudo mkdir -p /work
           sudo chown "$USER:$USER" /work
           mkdir -p /work/build /work/cache
