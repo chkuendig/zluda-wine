@@ -125,10 +125,10 @@ jobs:
               ccache --max-size=4G
               args=(-f /work/build/bridge-fast.mk SRCDIR="$PROTON_TREE" CONTAINER=1 BUILD_NAME=Proton-ZLUDA INTERNAL_TOOL_NAME=Proton-ZLUDA SOURCE_DATE_EPOCH=1791559305 BASE_SOURCE_DATE_EPOCH=1791559305 -j3 WINE_DEPENDS= WINE_x86_64_DEPENDS=)
               if [[ $CACHE_HIT == true ]]; then
-                make "${args[@]}" .wine-x86_64-source
+                make "${args[@]}" /work/build/.wine-x86_64-source
                 tar -C /work/build -xf /work/cache/wine-pieces.tar
               else
-                make "${args[@]}" .wine-wine-requests bridge-wine-pieces
+                make "${args[@]}" /work/build/.wine-wine-requests bridge-wine-pieces
                 tar -C /work/build -cf /work/cache/wine-pieces.tar src-wine/include obj-wine-x86_64/include \
                   obj-wine-x86_64/dlls/ntdll/ntdll.so obj-wine-x86_64/tools/winebuild/winebuild
               fi
