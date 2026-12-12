@@ -97,8 +97,7 @@ mod timing {
                 self.index,self.bytes,self.pitch,self.flags,self.batch,self.call);
             if let Some(polls)=polls{
                 fields.push_str(&format!(" polls={} sleep_us={} spin_polls={} yield_polls={} yield_us={}",
-                    polls.count,polls.sleep_us,polls.fast_retries.min(SPIN_POLLS),
-                    polls.fast_retries.saturating_sub(SPIN_POLLS),polls.yield_us));
+                    polls.count,polls.sleep_us,polls.spin_polls,polls.yield_polls,polls.yield_us));
             }
             line(start,if self.unmap{"unmap"}else{"map"},&fields);
         }}
@@ -134,29 +133,38 @@ mod timing {
             WriteFile(handle as *mut c_void,text.as_ptr().cast(),text.len() as u32,&mut written,std::ptr::null_mut());
         }}}
 }
-const SPIN_POLLS: u8 = 8;
-const YIELD_POLLS: u8 = 16;
+const SPIN_POLLS: u32 = 8;
+const YIELD_POLLS: u32 = 16;
+const QUERY_FAST_WAIT_US: u64 = 1_000;
 
 #[derive(Clone,Copy,Default)]
 struct PollStats {
-    fast_retries: u8,
+    spin_polls: u32,
+    yield_polls: u32,
     count: u32,
     sleep_us: u64,
     yield_us: u64,
 }
 
 impl PollStats {
+    fn spin(&mut self) {
+        self.spin_polls += 1;
+        std::hint::spin_loop();
+    }
+
     unsafe fn pending(&mut self, timing: bool) {
-        if self.fast_retries < SPIN_POLLS {
-            self.fast_retries += 1;
-            std::hint::spin_loop();
+        if self.spin_polls < SPIN_POLLS {
+            self.spin();
             return;
         }
+        self.pause(self.yield_polls < YIELD_POLLS, timing);
+    }
+
+    unsafe fn pause(&mut self, should_yield: bool, timing: bool) {
         // The caller drops the D3D multithread guard before retrying.
-        let should_yield = self.fast_retries < SPIN_POLLS + YIELD_POLLS;
         let delay = if should_yield { 0 } else { 1 };
         if should_yield {
-            self.fast_retries += 1;
+            self.yield_polls += 1;
         }
         let start = if timing { now_us() } else { 0 };
         Sleep(delay);
@@ -195,9 +203,35 @@ unsafe fn guarded<T>(r:&Resource,f:impl FnOnce()->T)->T{
 unsafe fn wait(r:&Resource,t:timing::Leg)->Answer{
     let start=now_us();let mut polls=PollStats::default();let result=drain(r,t.on,&mut polls);
     t.phase_with_polls(if t.unmap{"publish_wait"}else{"gpu_wait"},start,Some(polls));result}
-unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats)->Answer{guarded(r,||{com::end(r.context.0,r.ready.0);com::flush(r.context.0);});
-    let start=GetTickCount64();loop{let hr=guarded(r,||com::data(r.context.0,r.ready.0));
-        if hr==0{return Ok(());}if hr!=1||GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}polls.pending(on);}}
+unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats)->Answer {
+    let query_start = guarded(r, || {
+        let start = now_us();
+        com::end(r.context.0,r.ready.0);
+        com::flush(r.context.0);
+        start
+    });
+    let start = GetTickCount64();
+    let mut fast = query_start != 0;
+    loop {
+        let hr = guarded(r, || com::data(r.context.0,r.ready.0));
+        if hr == 0 {
+            return Ok(());
+        }
+        let elapsed_ms = GetTickCount64().wrapping_sub(start);
+        if hr != 1 || elapsed_ms >= 30000 {
+            return Err(UNKNOWN);
+        }
+        // Use the coarse clock as a backstop if QPC stalls. Once the budget
+        // expires, each pending poll uses Sleep(1) until the query completes.
+        fast = fast && elapsed_ms < 2
+            && now_us().checked_sub(query_start).is_some_and(|us| us < QUERY_FAST_WAIT_US);
+        if fast && polls.spin_polls / SPIN_POLLS <= polls.yield_polls {
+            polls.spin();
+        } else {
+            polls.pause(fast, on);
+        }
+    }
+}
 unsafe fn transfer(r:&mut Resource,input:bool,t:timing::Leg)->Answer{
     let mut mapped=com::Mapped::default();let start=GetTickCount64();let map_start=now_us();let mut polls=PollStats::default();
     loop{let hr=guarded(r,||com::map(r.context.0,r.staging.0,input,&mut mapped));
