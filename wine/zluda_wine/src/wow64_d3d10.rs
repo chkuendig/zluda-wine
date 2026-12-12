@@ -72,7 +72,7 @@ static REGISTRY:Mutex<Registry>=Mutex::new(Registry{owner:0,bindings:Vec::new(),
 // Tools reading that file must skip rows named d3d10_timing, whose fields are not `r=`/`dt=` call fields:
 // `<us> <tid> d3d10_timing op=<map|unmap|sync|register> [i=<index>] ph=<phase>
 // dt=<us> b=<bytes> p=<pitch> [f=<flags>] [w=.. h=.. tex=..] [batch=<id>
-// [n=<call>]] [polls=<count> sleep_us=<us>]`. Map phases: copy_in gpu_wait stage_map row_copy h2d; unmap
+// [n=<call>]] [polls=<Sleep(1) count> sleep_us=<us> spin_polls=<count> yield_polls=<count> yield_us=<us>]`. Map phases: copy_in gpu_wait stage_map row_copy h2d; unmap
 // phases: d2h stage_map row_copy publish publish_wait (legs skipped by
 // READONLY/WRITE_DISCARD flags are absent). batch identifies each Map/Unmap
 // API call, including its sync and all resources. It is not a frame counter.
@@ -96,7 +96,9 @@ mod timing {
                 "i={} ph={phase} dt={dt} b={} p={} f={} batch={} n={}",
                 self.index,self.bytes,self.pitch,self.flags,self.batch,self.call);
             if let Some(polls)=polls{
-                fields.push_str(&format!(" polls={} sleep_us={}",polls.count,polls.sleep_us));
+                fields.push_str(&format!(" polls={} sleep_us={} spin_polls={} yield_polls={} yield_us={}",
+                    polls.count,polls.sleep_us,polls.fast_retries.min(SPIN_POLLS),
+                    polls.fast_retries.saturating_sub(SPIN_POLLS),polls.yield_us));
             }
             line(start,if self.unmap{"unmap"}else{"map"},&fields);
         }}
@@ -132,15 +134,41 @@ mod timing {
             WriteFile(handle as *mut c_void,text.as_ptr().cast(),text.len() as u32,&mut written,std::ptr::null_mut());
         }}}
 }
+const SPIN_POLLS: u8 = 8;
+const YIELD_POLLS: u8 = 16;
+
 #[derive(Clone,Copy,Default)]
-struct PollStats { count:u32, sleep_us:u64 }
+struct PollStats {
+    fast_retries: u8,
+    count: u32,
+    sleep_us: u64,
+    yield_us: u64,
+}
+
 impl PollStats {
-    unsafe fn sleep(&mut self,on:bool) {
-        if !on { Sleep(1); return; }
-        let start=now_us();
-        Sleep(1);
-        self.count+=1;
-        self.sleep_us+=now_us().saturating_sub(start);
+    unsafe fn pending(&mut self, timing: bool) {
+        if self.fast_retries < SPIN_POLLS {
+            self.fast_retries += 1;
+            std::hint::spin_loop();
+            return;
+        }
+        // The caller drops the D3D multithread guard before retrying.
+        let should_yield = self.fast_retries < SPIN_POLLS + YIELD_POLLS;
+        let delay = if should_yield { 0 } else { 1 };
+        if should_yield {
+            self.fast_retries += 1;
+        }
+        let start = if timing { now_us() } else { 0 };
+        Sleep(delay);
+        if timing {
+            let elapsed = now_us().saturating_sub(start);
+            if should_yield {
+                self.yield_us += elapsed;
+            } else {
+                self.count += 1;
+                self.sleep_us += elapsed;
+            }
+        }
     }
 }
 unsafe fn timed<T>(t:timing::Leg,phase:&str,body:impl FnOnce()->Answer<T>)->Answer<T>{
@@ -169,12 +197,12 @@ unsafe fn wait(r:&Resource,t:timing::Leg)->Answer{
     t.phase_with_polls(if t.unmap{"publish_wait"}else{"gpu_wait"},start,Some(polls));result}
 unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats)->Answer{guarded(r,||{com::end(r.context.0,r.ready.0);com::flush(r.context.0);});
     let start=GetTickCount64();loop{let hr=guarded(r,||com::data(r.context.0,r.ready.0));
-        if hr==0{return Ok(());}if hr!=1||GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}polls.sleep(on);}}
+        if hr==0{return Ok(());}if hr!=1||GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}polls.pending(on);}}
 unsafe fn transfer(r:&mut Resource,input:bool,t:timing::Leg)->Answer{
     let mut mapped=com::Mapped::default();let start=GetTickCount64();let map_start=now_us();let mut polls=PollStats::default();
     loop{let hr=guarded(r,||com::map(r.context.0,r.staging.0,input,&mut mapped));
         if hr as u32!=0x887a000a{if hr<0{return Err(UNKNOWN);}break;}
-        if GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}polls.sleep(t.on);
+        if GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}polls.pending(t.on);
     }
     t.phase_with_polls("stage_map",map_start,Some(polls));
     let copy_start=now_us();

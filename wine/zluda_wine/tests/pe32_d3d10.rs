@@ -20,7 +20,8 @@ static COPY_IN:AtomicU32=AtomicU32::new(0);
 static COPY_OUT:AtomicU32=AtomicU32::new(0);
 static FREES:AtomicU32=AtomicU32::new(0);
 static POLL:AtomicU32=AtomicU32::new(0);
-static MAP_DELAY:AtomicU32=AtomicU32::new(1);
+const DELAYED_POLLS:u32=25;
+static MAP_DELAY:AtomicU32=AtomicU32::new(DELAYED_POLLS);
 static DATA_ERROR:AtomicU32=AtomicU32::new(0);
 fn fixture()->&'static Fixture{FIXTURE.get_or_init(||unsafe{
     let mut table=vec![0usize;112];
@@ -85,16 +86,24 @@ unsafe extern "system" fn copy(_:usize,dst:usize,src:usize){guarded();let mut i=
 }
 unsafe extern "system" fn map(_:usize,resource:usize,sub:u32,mode:u32,flags:u32,out:*mut com::Mapped)->i32{
     guarded();assert_eq!(sub,0);assert!(mode==1||mode==2);assert_eq!(flags,0x100000);
-    if MAP_DELAY.swap(0,Relaxed)!=0{return 0x887a000au32 as i32;}
+    assert_eq!(POLL.load(Relaxed),0,"staging map before query readiness");
+    if MAP_DELAY.fetch_update(Relaxed,Relaxed,|n|n.checked_sub(1)).is_ok(){
+        return 0x887a000au32 as i32;
+    }
     let mut images=IMAGES.lock().unwrap();let (data,row)=match kind(resource){2=>(images.stage.as_mut_ptr(),4),7=>(images.bstage.as_mut_ptr(),0),_=>panic!("not staging")};
     out.write(com::Mapped{data,row,depth:0});0
 }
 unsafe extern "system" fn unmap(_:usize,_:usize,sub:u32){guarded();assert_eq!(sub,0);}
-unsafe extern "system" fn end(_:usize,_:usize){guarded();POLL.store(1,Relaxed);}
+unsafe extern "system" fn end(_:usize,_:usize){
+    guarded();
+    // Delay the first query and staging map past the spin and yield budgets.
+    POLL.store(if MAP_DELAY.load(Relaxed)>0{DELAYED_POLLS}else{1},Relaxed);
+}
 unsafe extern "system" fn flush(_:usize){guarded();}
 unsafe extern "system" fn data(_:usize,_:usize,out:*mut c_void,bytes:u32,flags:u32)->i32{
     guarded();assert!(out.is_null());assert_eq!((bytes,flags),(0,1));
-    if DATA_ERROR.swap(0,Relaxed)!=0{return 0x887a0005u32 as i32;}POLL.swap(0,Relaxed) as i32
+    if DATA_ERROR.swap(0,Relaxed)!=0{return 0x887a0005u32 as i32;}
+    i32::from(POLL.fetch_update(Relaxed,Relaxed,|n|n.checked_sub(1)).is_ok())
 }
 pub unsafe fn submit(c:&Call32)->Option<i32>{
     let a=&c.args;match c.opcode{
