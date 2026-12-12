@@ -149,7 +149,11 @@ fn main(){unsafe{
     assert_eq!(raw(wow64_pe::cuFuncSetCacheConfig as *const (),&[0,2]),400);
     assert_eq!(raw(wow64_pe::cuFuncSetSharedMemConfig as *const (),&[0x40000010,3]),1);
     assert_eq!(CONTEXT_CALLS.load(Ordering::Relaxed),4,"only the four context hints query the current context");
-    d3d10_fixture::run(context);
+    if std::env::var_os("ZLUDA_WINE_D3D10_DEFER_PUBLISH").is_some_and(|flag| flag == "1") {
+        d3d10_fixture::deferred_publications(context);
+    } else {
+        d3d10_fixture::run(context);
+    }
     std::env::set_var("ZLUDA_WINE_INTEROP","0");
     assert_eq!(raw(wow64_pe::cuD3D10RegisterResource as *const (),&[1,0]),801);
     let path=std::path::PathBuf::from(format!("{}.{}",trace.display(),std::process::id()));

@@ -20,6 +20,7 @@ static COPY_IN:AtomicU32=AtomicU32::new(0);
 static COPY_OUT:AtomicU32=AtomicU32::new(0);
 static FREES:AtomicU32=AtomicU32::new(0);
 static POLL:AtomicU32=AtomicU32::new(0);
+static ENDS:AtomicU32=AtomicU32::new(0);
 const DELAYED_POLLS:u32=25;
 static MAP_DELAY:AtomicU32=AtomicU32::new(DELAYED_POLLS);
 static DATA_ERROR:AtomicU32=AtomicU32::new(0);
@@ -96,6 +97,7 @@ unsafe extern "system" fn map(_:usize,resource:usize,sub:u32,mode:u32,flags:u32,
 unsafe extern "system" fn unmap(_:usize,_:usize,sub:u32){guarded();assert_eq!(sub,0);}
 unsafe extern "system" fn end(_:usize,_:usize){
     guarded();
+    ENDS.fetch_add(1, Relaxed);
     // Delay the first query and staging map past the spin and yield budgets.
     POLL.store(if MAP_DELAY.load(Relaxed)>0{DELAYED_POLLS}else{1},Relaxed);
 }
@@ -214,4 +216,41 @@ pub unsafe fn run(first_context:u32){
     for &p in &fixture().objects{assert_eq!((*(p as *const Object)).refs.load(Relaxed),1,"COM reference leak");}
     assert_eq!(DEPTH.load(Relaxed),0);
     println!("PE32 D3D10 PASS: texture+buffer staging, fresh maps, read-only/discard, pitch/padding, duplicates/lifecycle, protected calls, single-thread owner, failure poison, context/COM cleanup");
+}
+
+pub unsafe fn deferred_publications(context: u32) {
+    let texture = fixture().objects[1];
+    assert_eq!(raw(api::cuD3D10RegisterResource as *const (), &[texture as u32, 0]), 0);
+    for value in [11u8, 29, 73] {
+        assert_eq!(map_one(texture, false), 0);
+        let offset = pointer_of(texture) as usize;
+        GPU.lock().unwrap()[offset] = value;
+        let before = ENDS.load(Relaxed);
+        assert_eq!(map_one(texture, true), 0);
+        assert_eq!(ENDS.load(Relaxed), before, "deferred Unmap should not end or poll a query");
+        assert_eq!(IMAGES.lock().unwrap().texture[0], value);
+        assert_eq!(IMAGES.lock().unwrap().texture[2..4], [0xa5, 0xa5]);
+    }
+
+    let before = ENDS.load(Relaxed);
+    let frees = FREES.load(Relaxed);
+    DATA_ERROR.store(1, Relaxed);
+    assert_eq!(raw(api::cuD3D10UnregisterResource as *const (), &[texture as u32]), 999);
+    assert_eq!(FREES.load(Relaxed), frees);
+    assert_eq!(raw(api::cuD3D10UnregisterResource as *const (), &[texture as u32]), 0);
+    assert_eq!(ENDS.load(Relaxed), before + 2);
+    assert_eq!(FREES.load(Relaxed), frees + 1);
+
+    assert_eq!(raw(api::cuD3D10RegisterResource as *const (), &[texture as u32, 0]), 0);
+    assert_eq!(map_one(texture, false), 0);
+    assert_eq!(map_one(texture, true), 0);
+    DATA_ERROR.store(1, Relaxed);
+    assert_eq!(raw(api::cuCtxDestroy_v2 as *const (), &[context]), 999);
+    assert_eq!(CTX.load(Relaxed), context, "failed publication fence must keep the context alive");
+    assert_eq!(raw(api::cuCtxDestroy_v2 as *const (), &[context]), 0);
+    assert_eq!(CTX.load(Relaxed), 0);
+    for &object in &fixture().objects {
+        assert_eq!((*(object as *const Object)).refs.load(Relaxed), 1);
+    }
+    println!("PE32 deferred publication PASS: alternating bytes, no Unmap poll, safe reclaim");
 }

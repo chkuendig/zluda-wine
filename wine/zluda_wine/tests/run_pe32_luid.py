@@ -16,4 +16,7 @@ environment=dict(os.environ,OUT_DIR=str(outputs[0].parent))
 binary=target_dir/'pe32-luid-probe.exe'
 subprocess.run(['rustup','run','1.99.0','rustc','--edition=2021','--target',target,
                 '-C','opt-level=1',str(crate/'tests/pe32_luid_probe.rs'),'-o',str(binary)],env=environment,check=True)
-subprocess.run([str(binary)],check=True)
+default_environment = os.environ.copy()
+default_environment.pop('ZLUDA_WINE_D3D10_DEFER_PUBLISH', None)
+subprocess.run([str(binary)], env=default_environment, check=True)
+subprocess.run([str(binary)], env=dict(default_environment, ZLUDA_WINE_D3D10_DEFER_PUBLISH='1'), check=True)

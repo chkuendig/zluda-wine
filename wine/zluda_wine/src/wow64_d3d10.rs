@@ -64,9 +64,16 @@ pub(super) mod com {
 struct Binding {ctx:u32,device:com::Owned,thread:u32}
 struct Resource {identity:com::Owned,source:com::Owned,staging:com::Owned,context:com::Owned,
     multithread:com::Owned,ready:com::Owned,ctx:u32,layout:Layout,allocation:u32,device:u32,index:u32,
-    host:Vec<u8>,flags:u32,mapped:bool,poisoned:bool}
+    host:Vec<u8>,flags:u32,mapped:bool,poisoned:bool,publish_pending:bool}
 struct Registry {owner:u32,bindings:Vec<Binding>,resources:Vec<Box<Resource>>}
 static REGISTRY:Mutex<Registry>=Mutex::new(Registry{owner:0,bindings:Vec::new(),resources:Vec::new()});
+static DEFER_PUBLISH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn defer_publish() -> bool {
+    *DEFER_PUBLISH.get_or_init(|| {
+        std::env::var_os("ZLUDA_WINE_D3D10_DEFER_PUBLISH").is_some_and(|value| value == "1")
+    })
+}
 // ZLUDA_WINE_INTEROP_TIMING=1 appends one line per relay leg to the ZLUDA_WINE_CALL_LOG file (stderr when
 // no call log is open), keeping the call-trace prefix `<us> <tid:x> <name>` with decimal microseconds.
 // Tools reading that file must skip rows named d3d10_timing, whose fields are not `r=`/`dt=` call fields:
@@ -271,11 +278,63 @@ unsafe fn register(resource:usize,flags:u32)->Answer{
     cuda(C32_ALLOC,&[pointer(&mut allocation),bytes,4])?;
     let device=d3d10_copy::align(allocation,alignment)?;
     let index=timing::next_index();
-    let r=Resource{identity,source,staging,context,multithread,ready,ctx,layout,allocation,device,index,host,flags:0,mapped:false,poisoned:false};
+    let r=Resource{identity,source,staging,context,multithread,ready,ctx,layout,allocation,device,index,host,
+        flags:0,mapped:false,poisoned:false,publish_pending:false};
     REGISTRY.lock().resources.push(Box::new(r));
     if on{timing::registered(index,&layout,start);}
     Ok(())
 }
+unsafe fn publish(r: &mut Resource, t: timing::Leg) -> Answer {
+    let deferred = defer_publish();
+    timed(t, "publish", || {
+        guarded(r, || {
+            com::copy(r.context.0, r.source.0, r.staging.0);
+            if deferred {
+                // DXVK orders the copy with consumers on this immediate
+                // context. Flush queues it without waiting for completion.
+                com::flush(r.context.0);
+            }
+        });
+        Ok(())
+    })?;
+    if deferred {
+        r.publish_pending = true;
+        Ok(())
+    } else {
+        wait(r, t)
+    }
+}
+
+unsafe fn drain_publication(r: &mut Resource) -> Answer {
+    if r.publish_pending {
+        drain(r, false, &mut PollStats::default())?;
+        r.publish_pending = false;
+    }
+    Ok(())
+}
+
+pub(super) unsafe fn with_publications_drained(ctx: u32, action: impl FnOnce() -> i32) -> i32 {
+    if !defer_publish() {
+        return action();
+    }
+    let result: Answer<i32> = (|| {
+        let _lease = Lease::acquire()?;
+        // Resource boxes stay in the registry while its relay lease is held.
+        let pending: Vec<*mut Resource> = REGISTRY.lock().resources.iter()
+            .filter(|r| r.ctx == ctx && r.publish_pending)
+            .map(|r| (&**r as *const Resource).cast_mut())
+            .collect();
+        if !pending.is_empty() {
+            binding(ctx)?;
+            for resource in pending {
+                drain_publication(&mut *resource)?;
+            }
+        }
+        Ok(action())
+    })();
+    result.unwrap_or_else(|status| status)
+}
+
 unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
     if count==0{return Ok(());}if count>32||resources.is_null()||
         resources as usize as u64+count as u64*4>1u64<<32{return Err(INVALID);}
@@ -293,11 +352,15 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
         let result=if unmap{
         if d3d10_copy::output(r.flags){timed(t,"d2h",||cuda(C32_DTOH,&[pointer(r.host.as_mut_ptr()),r.device,r.layout.bytes]))
             .and_then(|()|transfer(r,false,t))
-            .and_then(|()|timed(t,"publish",||{guarded(r,||com::copy(r.context.0,r.source.0,r.staging.0));Ok(())}))
-            .and_then(|()|wait(r,t))}else{Ok(())}
+            .and_then(|()|publish(r,t))}else{Ok(())}
     }else{
         if d3d10_copy::input(r.flags){let _=timed(t,"copy_in",||{guarded(r,||com::copy(r.context.0,r.staging.0,r.source.0));Ok(())});}
-        wait(r,t).and_then(|()|if d3d10_copy::input(r.flags){transfer(r,true,t)}else{Ok(())})
+        wait(r,t).and_then(|()| {
+            // The inbound event is on the same immediate context, after any
+            // older publication and any copy into staging for this Map.
+            r.publish_pending = false;
+            if d3d10_copy::input(r.flags) { transfer(r,true,t) } else { Ok(()) }
+        })
     };if let Err(e)=result{for &p in &found{(*p).poisoned=true;}return Err(e);}}
     for p in found{(*p).mapped=!unmap;}Ok(())
 }
@@ -323,6 +386,7 @@ unsafe fn unregister(resource:usize)->Answer{
     if (*r).mapped{return Err(ALREADY_MAPPED);}let on=crate::interop::timing();let start=now_us();
     cuda(C32_CTX_SYNC,&[])?;
     if on{timing::sync(timing::batch(),start);}
+    drain_publication(&mut *r)?;
     cuda(C32_FREE,&[(*r).allocation])?;
     let removed={let mut s=REGISTRY.lock();let i=s.resources.iter().position(|p|std::ptr::eq(&**p,r)).ok_or(INVALID_HANDLE)?;s.resources.swap_remove(i)};
     drop(removed);Ok(())

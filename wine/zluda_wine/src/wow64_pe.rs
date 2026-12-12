@@ -148,7 +148,8 @@ forward!(cuMemFree_v2(device: u32) => C32_FREE [device]);
 #[cfg_attr(all(windows, target_arch = "x86"), no_mangle)]
 pub unsafe extern "system" fn cuCtxDestroy_v2(ctx: *mut c_void) -> i32 {
     traced("cuCtxDestroy_v2", &[pointer(ctx)], || {
-        let status = call(C32_CTX_DESTROY, &[pointer(ctx)]);
+        let status = crate::wow64_d3d10::with_publications_drained(pointer(ctx), ||
+            call(C32_CTX_DESTROY, &[pointer(ctx)]));
         if status == 0 { crate::wow64_d3d10::destroyed(pointer(ctx)); storage_destroy(ctx); }
         status
     })
@@ -159,7 +160,8 @@ pub unsafe extern "system" fn cuCtxDestroy(ctx: *mut c_void) -> i32 { cuCtxDestr
 pub unsafe extern "system" fn cuCtxDetach(ctx: *mut c_void) -> i32 {
     traced("cuCtxDetach", &[pointer(ctx)], || {
         let mut destroyed = 0u32;
-        let status = call(C32_CTX_DETACH, &[pointer(ctx), pointer(&mut destroyed)]);
+        let status = crate::wow64_d3d10::with_publications_drained(pointer(ctx), ||
+            call(C32_CTX_DETACH, &[pointer(ctx), pointer(&mut destroyed)]));
         if status == 0 && destroyed != 0 { crate::wow64_d3d10::destroyed(pointer(ctx)); storage_destroy(ctx); }
         status
     })
