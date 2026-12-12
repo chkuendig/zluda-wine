@@ -6,8 +6,47 @@ use std::{ffi::{c_char, c_void, CStr, CString, OsStr}, io::Read, path::PathBuf, 
 extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dladdr(address: *const c_void, info: *mut DlInfo) -> i32;
     fn getenv(name:*const c_char)->*const c_char;
 }
+#[repr(C)]
+struct DlInfo {
+    filename: *const c_char,
+    base: *mut c_void,
+    symbol: *const c_char,
+    address: *mut c_void,
+}
+
+pub(super) struct BokehCompiler(usize);
+
+impl BokehCompiler {
+    pub(super) unsafe fn symbol(&self, name: &[u8]) -> Result<*mut c_void, i32> {
+        let name = CStr::from_bytes_with_nul(name).map_err(|_| 801)?;
+        let address = dlsym(self.0 as *mut c_void, name.as_ptr());
+        if address.is_null() { Err(801) } else { Ok(address) }
+    }
+}
+
+pub(super) unsafe fn bokeh_compiler() -> Result<&'static BokehCompiler, i32> {
+    use std::os::unix::ffi::OsStrExt;
+    static COMPILER: OnceLock<Result<BokehCompiler, i32>> = OnceLock::new();
+    COMPILER.get_or_init(|| {
+        let hip = symbol(b"hipGetDevice\0").map_err(|_| 801)?;
+        let mut info = DlInfo {
+            filename: std::ptr::null(), base: std::ptr::null_mut(),
+            symbol: std::ptr::null(), address: std::ptr::null_mut(),
+        };
+        if dladdr(hip, &mut info) == 0 || info.filename.is_null() { return Err(801); }
+        let hip_path = std::path::Path::new(OsStr::from_bytes(CStr::from_ptr(info.filename).to_bytes()));
+        let hip_path = hip_path.canonicalize().map_err(|_| 801)?;
+        if hip_path.file_name() != Some(OsStr::new("libamdhip64.so.7.2.70204")) { return Err(801); }
+        let path = hip_path.with_file_name("libhiprtc.so.7.2.70204");
+        let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| 801)?;
+        let library = dlopen(name.as_ptr(), 2); // RTLD_NOW | RTLD_LOCAL
+        if library.is_null() { Err(801) } else { Ok(BokehCompiler(library as usize)) }
+    }).as_ref().map_err(|code| *code)
+}
+
 // Retain the library for the process lifetime: cached addresses and handles
 // cannot outlive it. No global lock is held while a CUDA function runs.
 static BACKEND: OnceLock<Result<usize, CUerror>> = OnceLock::new();

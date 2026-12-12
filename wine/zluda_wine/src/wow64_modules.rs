@@ -178,7 +178,7 @@ impl State {
         }
         self.launch_parameters(h, &a[1..8], stream, &mut params)
     }
-    pub(super) unsafe fn launch_parameters(&self, h: usize, dimensions: &[u32], stream: usize,
+    pub(super) unsafe fn launch_parameters(&mut self, h: usize, dimensions: &[u32], stream: usize,
         params: &mut [usize; MAX_ARGS + 1 + MAX_GLOBALS]) -> Answer {
         let nargs = self.handles[h].nargs as usize;
         let module = self.handle(self.handles[h].owner, 2).ok_or(INVALID_HANDLE)?;
@@ -186,10 +186,24 @@ impl State {
         for (i, global) in self.handles[module].globals.iter().enumerate() {
             params[nargs + 1 + i] = address(&global.offset) as usize;
         }
+        let gated = self.context().bokeh.as_ref()
+            .and_then(|alias| alias.gate.as_ref()).is_some_and(|gate| gate.active());
+        if gated {
+            if nargs != 5 || dimensions != [20, 50, 1, 32, 8, 1, 0]
+            {
+                return Err(UNSUPPORTED);
+            }
+            self.context_mut().bokeh.as_mut().ok_or(INVALID)?.enqueue_gate(stream)?;
+        }
         native("cuLaunchKernel", &[self.handles[h].native as u64,
             dimensions[0] as u64, dimensions[1] as u64, dimensions[2] as u64,
             dimensions[3] as u64, dimensions[4] as u64, dimensions[5] as u64,
-            dimensions[6] as u64, stream as u64, params.as_mut_ptr() as usize as u64, 0])
+            dimensions[6] as u64, stream as u64, params.as_mut_ptr() as usize as u64, 0])?;
+        if gated {
+            self.context_mut().bokeh.as_mut().and_then(|alias| alias.gate.as_mut())
+                .ok_or(INVALID)?.submitted();
+        }
+        Ok(())
     }
     pub(super) unsafe fn dispatch_module(&mut self, op: u32, a: &[u32; 16]) -> Answer {
         match op {

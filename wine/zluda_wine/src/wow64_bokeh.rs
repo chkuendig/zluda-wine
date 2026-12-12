@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Verification path for one read-only D3D10 texture. Only the pitched
 //! texture setter may see the HIP-managed alias.
-use super::{ops::ArrayDescriptor, *};
+use super::{bokeh_gate::Gate, ops::ArrayDescriptor, *};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const BYTES: usize = 640 * 400 * 4;
@@ -104,6 +104,7 @@ pub(super) struct Alias {
     used: bool,
     binding: Option<Binding>,
     readback: Vec<u8>,
+    pub(super) gate: Option<Gate>,
 }
 
 impl Alias {
@@ -133,7 +134,7 @@ impl Alias {
         }
         Ok(Self {
             hip, imported, mapped, offset, pci, compared: false, used: false,
-            binding: None, readback,
+            binding: None, readback, gate: None,
         })
     }
 
@@ -144,15 +145,39 @@ impl Alias {
             return Err(INVALID);
         }
         self.hip.verify_device(self.pci)?;
-        if (self.hip.read)(self.readback.as_mut_ptr(), self.mapped, BYTES, 2) != 0 {
+        let source = match &self.gate {
+            Some(gate) => gate.comparison_address()?,
+            None => self.mapped,
+        };
+        if (self.hip.read)(self.readback.as_mut_ptr(), source, BYTES, 2) != 0 {
             return Err(FAILED);
         }
+        // The saved relay rows and the copied GPU input use identical packed
+        // four-byte pixels. Compare every channel and every pixel.
         if std::slice::from_raw_parts(ptr::<u8>(reference), BYTES) != self.readback.as_slice() {
             return Err(FAILED);
         }
-        self.compared = true;
-        self.used = false;
+        if let Some(gate) = &mut self.gate {
+            gate.compared();
+        } else {
+            self.compared = true;
+            self.used = false;
+        }
         Ok(())
+    }
+
+    pub(super) fn note_gated_binding(&mut self, offset: u32, pitch: u32, row: usize, span: usize) -> Answer {
+        if offset == self.offset {
+            if let Some(gate) = self.gate.as_mut().filter(|gate| gate.active()) {
+                if pitch != PITCH || row != PITCH as usize || span != BYTES { return Err(UNSUPPORTED); }
+                return gate.bind();
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) unsafe fn enqueue_gate(&mut self, stream: usize) -> Answer {
+        self.gate.as_mut().ok_or(INVALID)?.enqueue(self.mapped, stream)
     }
 
     pub(super) unsafe fn bind(
@@ -180,9 +205,11 @@ impl Alias {
     }
 
     unsafe fn return_to_producer(&mut self) -> Result<bool, i32> {
-        if !self.compared {
-            return Err(INVALID);
+        if let Some(gate) = &mut self.gate {
+            gate.finish()?;
+            return Ok(true);
         }
+        if !self.compared { return Err(INVALID); }
         native("cuCtxSynchronize", &[])?;
         if let Some(bound) = &self.binding {
             native("cuTexRefSetAddress2D_v3", &[
@@ -199,6 +226,7 @@ impl Alias {
             return Err(FAILED);
         }
         self.hip.verify_device(self.pci)?;
+        if let Some(gate) = &mut self.gate { gate.close()?; }
         if self.mapped != 0 {
             if (self.hip.free)(self.mapped) != 0 {
                 return Err(FAILED);
@@ -214,21 +242,41 @@ impl Alias {
 }
 
 impl State {
-    pub(super) unsafe fn import_bokeh(&mut self, args: &[u32; 16]) -> Answer {
-        if std::env::var_os("ZLUDA_WINE_BOKEH_SHARE").is_none_or(|value| value != "1") {
+    pub(super) unsafe fn import_bokeh(&mut self, op: u32, args: &[u32; 16]) -> Answer {
+        if std::env::var_os("ZLUDA_WINE_BOKEH_SHARE").is_none_or(|value| value != "1") ||
+            op == C32_BOKEH_IMPORT_GATE && (
+                !std::env::var_os("ZLUDA_WINE_BOKEH_FLAG").is_some_and(|value| value == "1") ||
+                !std::env::var_os("SteamAppId").is_some_and(|value| value == "8190"))
+        {
             return Err(UNSUPPORTED);
         }
-        let fd = i32::try_from(args[0]).ok().filter(|&fd| fd >= 3).ok_or(INVALID)?;
-        let owned = OwnedFd::from_raw_fd(fd);
+        let owned_fd = |value| i32::try_from(value).ok().filter(|&fd| fd >= 3)
+            .map(|fd| OwnedFd::from_raw_fd(fd));
+        let payload = owned_fd(args[0]);
+        let flag = if op == C32_BOKEH_IMPORT_GATE && args[3] != args[0] {
+            owned_fd(args[3])
+        } else { None };
+        if op == C32_BOKEH_IMPORT_GATE && (flag.is_none() || args[2] == 0) {
+            return Err(UNSUPPORTED);
+        }
         self.prepare()?;
         self.current_context()?;
         let offset = args[1];
-        self.translate(offset, BYTES as u32)?;
+        let destination = self.translate(offset, BYTES as u32)?;
         // One resource and one CUDA context in this experiment.
         if self.contexts.iter().any(|context| context.bokeh.is_some()) {
             return Err(UNSUPPORTED);
         }
-        let alias = Alias::import(owned, offset, args[2])?;
+        let mut alias = Alias::import(payload.ok_or(INVALID)?, offset, args[2])?;
+        if let Some(fd) = flag {
+            match Gate::import(&fd, destination) {
+                Ok(gate) => alias.gate = Some(gate),
+                Err(error) => {
+                    let _ = alias.close();
+                    return Err(error);
+                }
+            }
+        }
         self.context_mut().bokeh = Some(alias);
         Ok(())
     }
@@ -238,6 +286,10 @@ impl State {
         let alias = context.bokeh.as_mut().filter(|alias| alias.offset == args[0])
             .ok_or(INVALID_HANDLE)?;
         match op {
+            C32_BOKEH_ARM => {
+                alias.hip.verify_device(alias.pci)?;
+                alias.gate.as_mut().ok_or(INVALID)?.arm(args[1])
+            }
             C32_BOKEH_COMPARE => alias.compare(args[1]),
             C32_BOKEH_RETURN if args[1] != 0 => {
                 write32(args[1], u32::from(alias.return_to_producer()?));

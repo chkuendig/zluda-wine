@@ -61,7 +61,13 @@ impl State {
                 if a[1] != 0 { write32(a[1], 1); }
                 Ok(())
             }
-            C32_CTX_SYNC => native("cuCtxSynchronize", &[]),
+            C32_CTX_SYNC => {
+                native("cuCtxSynchronize", &[])?;
+                if let Some(gate) = self.context_mut().bokeh.as_mut().and_then(|alias| alias.gate.as_mut()) {
+                    gate.verify_after_sync()?;
+                }
+                Ok(())
+            }
             C32_ALLOC => {
                 if a[0] == 0 || a[2] != 4 { return Err(INVALID); }
                 let offset = self.alloc_range(a[1], 0)?;
@@ -202,6 +208,7 @@ impl State {
                 native("cuTexRefSetAddress2D_v3", &[texture, address(&d), device, a[3] as u64])?;
                 if let Some(alias) = &mut self.context_mut().bokeh {
                     alias.unbound(texture);
+                    alias.note_gated_binding(a[2], a[3], row, span)?;
                 }
                 Ok(())
             }
@@ -239,7 +246,7 @@ impl State {
                     }
                 }
             }
-            C32_BOKEH_COMPARE | C32_BOKEH_RETURN | C32_BOKEH_CLOSE => self.bokeh_operation(op, a),
+            C32_BOKEH_COMPARE | C32_BOKEH_RETURN | C32_BOKEH_CLOSE | C32_BOKEH_ARM => self.bokeh_operation(op, a),
             _ => self.dispatch_module(op, a),
         }
     }

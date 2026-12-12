@@ -9,6 +9,8 @@ use std::{ffi::{c_char, c_void, CStr, CString}, sync::{Mutex, OnceLock}};
 #[path = "wow64_legacy.rs"] mod legacy;
 #[path = "wow64_ops.rs"] mod ops;
 #[path = "wow64_bokeh.rs"] mod bokeh;
+#[path = "wow64_bokeh_gate.rs"]
+mod bokeh_gate;
 #[cfg(test)] #[path = "../tests/pci_parity.rs"] mod pci_tests;
 const POOL_BYTES: u32 = 512 * 1024 * 1024;
 const MAX_HANDLES: usize = 2048;
@@ -222,8 +224,8 @@ impl State {
         if status == 0 { Ok(()) } else { Err(status) }
     }
     unsafe fn dispatch(&mut self, op: u32, a: &[u32; 16]) -> Answer {
-        if op == C32_BOKEH_IMPORT {
-            return self.import_bokeh(a);
+        if matches!(op, C32_BOKEH_IMPORT | C32_BOKEH_IMPORT_GATE) {
+            return self.import_bokeh(op, a);
         }
         self.prepare()?;
         let x = a.map(u64::from);
