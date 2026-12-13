@@ -370,6 +370,10 @@ impl Gate {
         })
     }
 
+    pub(super) fn abandon_after_context_sync(&mut self) {
+        self.epoch = Epoch::Idle;
+    }
+
     pub(super) unsafe fn close(&mut self) -> Answer {
         if self.active() { return Err(HOST_FAILURE); }
         if self.module != 0 {

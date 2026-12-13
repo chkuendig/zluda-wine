@@ -403,9 +403,15 @@ impl Alias {
             return Err(FAILED);
         }
         self.hip.verify_device(self.pci, None)?;
-        if let Some(pair) = &mut self.native_vk { pair.drain()?; }
-        if let Some(output) = &mut self.output {
+        if let Some(pair) = &mut self.native_vk {
+            // Early teardown can leave a released epoch without an acquire.
+            // The bounded gate must finish before its mappings are freed.
             native("cuCtxSynchronize", &[])?;
+            pair.drain()?;
+            if let Some(gate) = &mut self.gate { gate.abandon_after_context_sync(); }
+        }
+        if let Some(output) = &mut self.output {
+            if self.native_vk.is_none() { native("cuCtxSynchronize", &[])?; }
             if output.mapped != 0 {
                 if (self.hip.free)(output.mapped) != 0 { return Err(FAILED); }
                 output.mapped = 0;

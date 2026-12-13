@@ -172,8 +172,8 @@ struct Slot {
     release: vk::Fence,
     delivery: vk::Fence,
     epoch: u32,
-    released: bool,
-    delivered: bool,
+    release_submitted: bool,
+    delivery_submitted: bool,
 }
 
 struct ReturnJob {
@@ -242,7 +242,6 @@ impl Worker {
         if let Some(thread) = self.thread.take() {
             thread.join().map_err(|_| FAILED)?;
         }
-        if self.state.failed.load(Ordering::Acquire) { return Err(FAILED); }
         Ok(())
     }
 }
@@ -316,7 +315,6 @@ impl Pair {
     unsafe fn image_copy(&self, command: vk::CommandBuffer, image: VkRelayImage, buffer: vk::Buffer, input: bool) {
         let device = &self.vk.device;
         let image_handle = vk::Image::from_raw(image.image());
-        let layout = vk::ImageLayout::from_raw(image.layout as i32);
         let (transfer_layout, access) = if input {
             (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_READ)
         } else {
@@ -329,7 +327,7 @@ impl Pair {
         let any_access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
         device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[],
-            &[barrier.old_layout(layout).new_layout(transfer_layout).src_access_mask(any_access).dst_access_mask(access)]);
+            &[barrier.old_layout(transfer_layout).new_layout(transfer_layout).src_access_mask(any_access).dst_access_mask(access)]);
         let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
             .image_extent(vk::Extent3D { width: image.width, height: image.height, depth: 1 });
@@ -340,7 +338,7 @@ impl Pair {
         }
         device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[],
-            &[barrier.old_layout(transfer_layout).new_layout(layout).src_access_mask(access).dst_access_mask(any_access)]);
+            &[barrier.old_layout(transfer_layout).new_layout(transfer_layout).src_access_mask(access).dst_access_mask(any_access)]);
     }
 
     fn ownership(&self, buffer: &Buffer, release: bool) -> vk::BufferMemoryBarrier<'static> {
@@ -365,15 +363,18 @@ impl Pair {
         let i = Self::slot(epoch);
         let slot = &self.slots[i];
         if slot.epoch != 0 {
-            if !slot.delivered || !vk_result(device.get_fence_status(slot.release))? ||
+            if !slot.delivery_submitted || !vk_result(device.get_fence_status(slot.release))? ||
                 !vk_result(device.get_fence_status(slot.delivery))?
             {
                 self.log.record("native.ring_busy", FAILED, format_args!("epoch={epoch} slot_epoch={}", slot.epoch));
                 return Err(FAILED);
             }
         }
-        vk_result(device.reset_fences(&[slot.release, slot.delivery]))?;
+        let release_fence = slot.release;
         let [copy, mark, _] = slot.commands;
+        vk_result(device.reset_fences(&[slot.release, slot.delivery]))?;
+        self.slots[i].release_submitted = false;
+        self.slots[i].delivery_submitted = false;
         self.begin(copy)?;
         self.image_copy(copy, self.images[0], self.input.buffer, true);
         if epoch == 1 { self.image_copy(copy, self.images[1], self.output.buffer, true); }
@@ -400,10 +401,9 @@ impl Pair {
                 .wait_dst_stage_mask(&stages).push_next(&mut wait),
         ];
         self.safe_to_destroy = false;
-        vk_result(device.queue_submit(self.vk.queue, &submits, slot.release))?;
+        vk_result(device.queue_submit(self.vk.queue, &submits, release_fence))?;
         self.slots[i].epoch = epoch;
-        self.slots[i].released = true;
-        self.slots[i].delivered = false;
+        self.slots[i].release_submitted = true;
         self.epoch = epoch;
         Ok(())
     }
@@ -462,17 +462,18 @@ impl Pair {
         let submit = vk::SubmitInfo::default().wait_semaphores(&semaphores).wait_dst_stage_mask(&stages)
             .command_buffers(&commands).push_next(&mut wait);
         vk_result(device.queue_submit(self.vk.queue, &[submit], slot.delivery))?;
-        self.slots[i].delivered = true;
+        self.slots[i].delivery_submitted = true;
         self.acquired = epoch;
         Ok(())
     }
 
     pub(super) unsafe fn drain(&mut self) -> Answer {
-        if self.epoch != self.acquired { return Err(FAILED); }
         if let Some(worker) = &mut self.worker { worker.close()?; }
         let device = &self.vk.device;
-        let fences: Vec<_> = self.slots.iter().filter(|slot| slot.released)
-            .flat_map(|slot| [slot.release, slot.delivery]).collect();
+        let fences: Vec<_> = self.slots.iter().flat_map(|slot| [
+            slot.release_submitted.then_some(slot.release),
+            slot.delivery_submitted.then_some(slot.delivery),
+        ]).flatten().collect();
         if !fences.is_empty() {
             vk_result(device.wait_for_fences(&fences, true, CLOSE_NS))?;
         }

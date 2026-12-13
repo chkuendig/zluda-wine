@@ -104,6 +104,15 @@ pub(super) mod com {
             layout:vk_layout,format:info[4],width:layout.width,height:layout.height })
     }
 
+    pub unsafe fn vk_transition(device: usize, surface: usize, default_layout: u32, transfer_layout: u32) {
+        let color_subresource = [1u32, 0, 1, 0, 1];
+        // Stock DXVK uses its tracked old layout when the two arguments
+        // differ and the old-layout hint is not UNDEFINED.
+        let old_hint = if default_layout == transfer_layout { 1 } else { default_layout };
+        invoke!(device,5,(usize,*const u32,u32,u32)->(),surface,
+            color_subresource.as_ptr(),old_hint,transfer_layout);
+    }
+
     pub unsafe fn vk_submit(device: usize, submit: impl FnOnce() -> Answer) -> Answer {
         invoke!(device,6,()->(),); // Flush and synchronize DXVK's command thread.
         invoke!(device,7,()->(),);
@@ -172,7 +181,14 @@ struct BokehStage {
     return_token: u32,
 }
 struct SharedOutput { texture: Option<com::Owned>, source: com::Owned, index: u32, offset: u32 }
-struct NativeVkStage { device: com::Owned, _surfaces: [com::Owned; 2] }
+struct NativeVkStage {
+    device: com::Owned,
+    surfaces: [com::Owned; 2],
+    layouts: [u32; 2],
+    separate_output: bool,
+}
+const VK_TRANSFER_SOURCE: u32 = 6;
+const VK_TRANSFER_DESTINATION: u32 = 7;
 struct Resource {identity:com::Owned,source:com::Owned,staging:com::Owned,context:com::Owned,
     multithread:com::Owned,ready:com::Owned,ctx:u32,layout:Layout,allocation:u32,device:u32,index:u32,
     host:Vec<u8>,flags:u32,mapped:bool,poisoned:bool,
@@ -524,7 +540,8 @@ unsafe fn prepare_native_vk(input: &mut Resource, read_write: bool) -> Answer {
     let shared_output = SharedOutput { texture:None, source, index:(*output).index, offset:(*output).device };
     input.bokeh = Some(BokehStage { texture:com::Owned(0), interop:com::Owned(0), marker:true,
         epoch:0, checked_epoch:0, return_interop:None, output_epoch:0, shared_output:Some(shared_output),
-        native:Some(NativeVkStage { device, _surfaces:surfaces }), return_token:0 });
+        native:Some(NativeVkStage { device, surfaces, layouts: request.images.map(|image| image.layout),
+            separate_output: !read_write }), return_token:0 });
     Ok(())
 }
 
@@ -581,6 +598,10 @@ unsafe fn bokeh_flag_map(r: &mut Resource) -> Answer {
         // It is mapped only after the existing return fence.
         if !bokeh_timeline_without_oracle() { com::copy(r.context.0, r.staging.0, r.source.0); }
         if let Some(native) = &stage.native {
+            com::vk_transition(native.device.0, native.surfaces[0].0, native.layouts[0], VK_TRANSFER_SOURCE);
+            if epoch == 1 && native.separate_output {
+                com::vk_transition(native.device.0, native.surfaces[1].0, native.layouts[1], VK_TRANSFER_SOURCE);
+            }
             return com::vk_submit(native.device.0, || cuda(C32_NATIVE_VK_PAIR,
                 &[r.device, NATIVE_VK_RELEASE, epoch]));
         }
@@ -723,7 +744,8 @@ unsafe fn publish_bokeh_output(r: &mut Resource, t: timing::Leg) -> Answer<bool>
         let texture = stage.shared_output.as_ref().and_then(|output| output.texture.as_ref()).map(|item| item.0);
         (input.bokeh_active, stage.epoch, stage.checked_epoch, stage.output_epoch,
             stage.return_interop.as_ref().map_or(0, |item| item.0), texture,
-            stage.native.as_ref().map(|native| native.device.0), input.device, stage.return_token)
+            stage.native.as_ref().map(|native| (native.device.0, native.surfaces[1].0, native.layouts[1])),
+            input.device, stage.return_token)
     };
     let resource = r.index;
     let step = |name| OracleStep { resource, epoch, name };
@@ -748,9 +770,11 @@ unsafe fn publish_bokeh_output(r: &mut Resource, t: timing::Leg) -> Answer<bool>
             if status != 0 { return Err(status); }
         }
         // The Vulkan acquire and copy must precede translated game draws.
-        if let Some(device) = native {
-            guarded(r, || com::vk_submit(device, || cuda(C32_NATIVE_VK_PAIR,
-                &[origin, NATIVE_VK_ACQUIRE, epoch])))?;
+        if let Some((device, surface, layout)) = native {
+            guarded(r, || {
+                com::vk_transition(device, surface, layout, VK_TRANSFER_DESTINATION);
+                com::vk_submit(device, || cuda(C32_NATIVE_VK_PAIR, &[origin, NATIVE_VK_ACQUIRE, epoch]))
+            })?;
         } else {
             let texture = texture.ok_or(UNKNOWN)?;
             guarded(r, || com::copy(r.context.0, r.source.0, texture));
