@@ -1,0 +1,62 @@
+name: Q24 standalone stock DXVK probe
+
+on:
+  push:
+    branches: [ci/q24-stock-dxvk-probe-20261213]
+    paths: ['.github/workflows/q24-stock-dxvk-probe.yml', 'ci/q24-stock-dxvk-probe/**']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      VULKAN_HEADERS_REF: e3b1eec08173d6b825cd3ac88c885a63b621504a
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: e3b1eec08173d6b825cd3ac88c885a63b621504a
+          path: vulkan-headers
+      - name: Install PE32 compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends gcc-mingw-w64-i686
+      - name: Compile and pin both standalone files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C vulkan-headers rev-parse HEAD)" = "$VULKAN_HEADERS_REF"
+          mkdir qualified
+          export PROBE_DIR=ci/q24-stock-dxvk-probe
+          flags=(-O2 -Wall -Wextra -Werror -I"$PWD/vulkan-headers/include")
+          cc "${flags[@]}" -shared -fPIC -fvisibility=hidden "$PROBE_DIR/probe-layer.c" -o qualified/probe-layer.so
+          i686-w64-mingw32-gcc "${flags[@]}" -nostdlib -fno-stack-protector -fno-builtin \
+            -Wl,-e,_mainCRTStartup "$PROBE_DIR/probe.c" -ld3d11 -lmsvcrt -lkernel32 -o qualified/probe.exe
+          objdump -p qualified/probe.exe > qualified/PE-IMPORTS.txt
+          file qualified/probe.exe qualified/probe-layer.so | tee qualified/IDENTITIES.txt
+          grep -q 'PE32 executable' qualified/IDENTITIES.txt
+          grep -q 'ELF 64-bit' qualified/IDENTITIES.txt
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+          src=Path(os.environ['PROBE_DIR']); out=Path('qualified')
+          sha=lambda path:hashlib.sha256(path.read_bytes()).hexdigest()
+          result={'PASS':True,'head':os.environ['GITHUB_SHA'],'run':int(os.environ['GITHUB_RUN_ID']),
+                  'attempt':int(os.environ['GITHUB_RUN_ATTEMPT']),'headers':os.environ['VULKAN_HEADERS_REF'],
+                  'source':{name:sha(src/name) for name in ('probe.c','probe-layer.c')},
+                  'files':{name:sha(out/name) for name in ('probe.exe','probe-layer.so')},
+                  'identities':(out/'IDENTITIES.txt').read_text().splitlines(),
+                  'compilers':{name:subprocess.check_output([name,'--version'],text=True).splitlines()[0]
+                               for name in ('cc','i686-w64-mingw32-gcc')}}
+          (out/'RESULT.json').write_text(json.dumps(result,indent=2)+'\n')
+          PY
+          (cd qualified && sha256sum RESULT.json probe.exe probe-layer.so PE-IMPORTS.txt IDENTITIES.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: q24-stock-dxvk-probe-${{ github.sha }}
+          path: qualified/
+          if-no-files-found: error
