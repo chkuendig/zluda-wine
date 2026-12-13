@@ -215,6 +215,11 @@ pub(crate) unsafe extern "C" fn dispatch(pointer: *mut c_void) -> i32 {
         match crate::unix_context_storage::dispatch(call) { Some(result)=>result,None=>crate::dark_unix::typed_call(call) }
     } else if call.function == crate::dark_protocol::LEGACY_QUERY {
         crate::dark_unix::legacy_query(call)
+    } else if crate::wow64_unix::graphics_relay::blocks_context_destroy(call) {
+        Err(CUerror::NOT_PERMITTED)
+    } else if call.function == crate::graphics_relay_protocol::CALL {
+        if !enabled() { Err(CUerror::NOT_INITIALIZED) }
+        else { crate::wow64_unix::graphics_relay::dispatch(call) }
     } else if let Some(result) = crate::unix_callback_api::dispatch(call) {
         result
     } else {

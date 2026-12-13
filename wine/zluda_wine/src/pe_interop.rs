@@ -6,8 +6,13 @@ use crate::{cuda::*,unixlib,d3d11 as com};
 #[cfg(not(windows))] use crate::interop_tests::{os,raw,available,callbacks as pe_callbacks};
 use std::{ffi::c_void,cell::UnsafeCell,sync::atomic::{AtomicBool,Ordering}};
 use crate::pe_sync::Mutex;
+#[cfg(windows)]
+#[path = "pe_graphics_relay.rs"] mod shared;
 #[derive(Default)]
-struct Resource {texture:usize,staging:usize,context:usize,multithread:usize,ready:usize,identity:usize,cuda:usize,array:usize,pixels:usize,width:u32,height:u32,event:usize,mapped:bool,pending:bool,poisoned:bool,primed:bool,flags:u32}
+struct Resource {texture:usize,staging:usize,context:usize,multithread:usize,ready:usize,identity:usize,cuda:usize,array:usize,pixels:usize,width:u32,height:u32,event:usize,mapped:bool,pending:bool,poisoned:bool,primed:bool,flags:u32,
+    #[cfg(windows)]
+    shared: Option<shared::Resource>,
+}
 struct Node {next:usize,data:UnsafeCell<Resource>}
 struct State {head:usize,owner:Option<usize>}
 static REGISTRY:Mutex<State>=Mutex::new(State{head:0,owner:None});
@@ -70,6 +75,18 @@ pub unsafe extern "system" fn cuGraphicsD3D11RegisterResource(out:*mut CUgraphic
     let duplicate={let state=REGISTRY.lock();let mut p=state.head;let mut duplicate=false;while p!=0{if value(p as *mut Node).identity==t.identity{duplicate=true;break;}p=(*(p as *const Node)).next;}duplicate};
     if duplicate {let r=raw("cuArrayDestroy",&[t.array as u64]);cleanup(&t);return r.and(Err(CUerror::INVALID_HANDLE));}
     let node=std::alloc::alloc(std::alloc::Layout::new::<Node>()).cast::<Node>();if node.is_null(){let _=raw("cuArrayDestroy",&[t.array as u64]);cleanup(&t);return Err(CUerror::OUT_OF_MEMORY);}
+    #[cfg(windows)]
+    if crate::graphics_relay_protocol::enabled() {
+        match shared::Resource::open(&t) {
+            Ok(resource) => t.shared = Some(resource),
+            Err(error) => {
+                std::alloc::dealloc(node.cast(),std::alloc::Layout::new::<Node>());
+                let _ = raw("cuArrayDestroy",&[t.array as u64]);
+                cleanup(&t);
+                return Err(error);
+            }
+        }
+    }
     let mut state=REGISTRY.lock();node.write(Node{next:state.head,data:UnsafeCell::new(t)});state.head=node as usize;ACTIVE.store(true,Ordering::Release);*out=node.cast();Ok(())
 }
 unsafe fn protected<T>(t:&Resource,f:impl FnOnce()->T)->T {com::enter(t.multithread);let r=f();com::leave(t.multithread);r}
@@ -114,6 +131,18 @@ unsafe fn batch(count:u32,handles:*mut CUgraphicsResource,stream:CUstream,unmap:
         for i in 0..count {let handle=*handles.add(i as usize);for j in 0..i{if *handles.add(j as usize)==handle{return Err(CUerror::INVALID_VALUE);}}
             let node=find(handle);if node.is_null(){return Err(CUerror::INVALID_HANDLE);}let t=value(node);current(t)?;drain(t)?;if t.mapped!=unmap{return Err(if unmap{CUerror::NOT_MAPPED}else{CUerror::ALREADY_MAPPED});}
         }
+        #[cfg(windows)]
+        if (0..count).any(|i| value(find(*handles.add(i as usize))).shared.is_some()) {
+            for i in 0..count {
+                let t = value(find(*handles.add(i as usize)));
+                if let Err(error) = shared::transfer(t,stream,ptsz,unmap) {
+                    for j in 0..count { value(find(*handles.add(j as usize))).poisoned = true; }
+                    return Err(error);
+                }
+            }
+            for i in 0..count { value(find(*handles.add(i as usize))).mapped = !unmap; }
+            return Ok(());
+        }
         if !unmap {
             if (0..count).any(|i|needs_input(value(find(*handles.add(i as usize))))) {
                 synchronize(stream,ptsz)?;
@@ -142,7 +171,10 @@ unsafe fn resource(handle:CUgraphicsResource,operation:u32,out:*mut c_void,a:u32
             1=>return Err(if t.mapped{CUerror::NOT_MAPPED_AS_POINTER}else{CUerror::NOT_MAPPED}),
             2=>{if t.mapped{return Err(CUerror::ALREADY_MAPPED);}if a>2{return Err(CUerror::INVALID_VALUE);}t.flags=a;},
             3=>return Err(CUerror::NOT_SUPPORTED),
-            4=>{if t.mapped{return Err(CUerror::ALREADY_MAPPED);}drain(t)?;raw("cuArrayDestroy",&[t.array as u64])?;
+            4=>{if t.mapped{return Err(CUerror::ALREADY_MAPPED);}drain(t)?;
+                #[cfg(windows)]
+                if let Some(shared) = &t.shared { shared.close()?; t.shared = None; }
+                raw("cuArrayDestroy",&[t.array as u64])?;
                 {let mut s=REGISTRY.lock();let mut p=&mut s.head as *mut usize;while *p!=node as usize{p=&mut (*(*p as *mut Node)).next;}*p=(*node).next;}
                 cleanup(t);std::alloc::dealloc(node.cast(),std::alloc::Layout::new::<Node>());
             },_=>return Err(CUerror::INVALID_VALUE),

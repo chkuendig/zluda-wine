@@ -12,6 +12,7 @@ use std::{ffi::{c_char, c_void, CStr, CString}, sync::{Mutex, OnceLock}};
 #[path = "wow64_bokeh_gate.rs"]
 mod bokeh_gate;
 #[path = "wow64_native_vk.rs"] mod native_vk;
+#[path = "unix_graphics_relay.rs"] pub(crate) mod graphics_relay;
 #[cfg(test)] #[path = "../tests/pci_parity.rs"] mod pci_tests;
 const POOL_BYTES: u32 = 512 * 1024 * 1024;
 const MAX_HANDLES: usize = 2048;

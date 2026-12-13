@@ -42,3 +42,101 @@ const _:()={
     assert!(std::mem::offset_of!(Mapped,row)==8);
     assert!(std::mem::offset_of!(Mapped,depth)==12);
 };
+
+#[cfg(windows)]
+pub mod vk {
+    use super::*;
+    use crate::{cuda::CUerror, wow64_protocol::VkRelayImage};
+
+    const SURFACE: Guid = Guid {a:0x5546cf8c,b:0x77e7,c:0x4341,d:[0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d]};
+    const DEVICE1: Guid = Guid {a:0xe2ef5fa5,b:0xdc21,c:0x4af7,d:[0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x24]};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ImageInfo {
+        kind: u32,
+        next: usize,
+        flags: u32,
+        image_type: u32,
+        format: u32,
+        width: u32,
+        height: u32,
+        depth: u32,
+        levels: u32,
+        layers: u32,
+        samples: u32,
+        tiling: u32,
+        usage: u32,
+        sharing: u32,
+        families: u32,
+        family_indices: usize,
+        initial_layout: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<ImageInfo>() == 88);
+    const _: () = assert!(std::mem::offset_of!(ImageInfo, usage) == 56);
+    const _: () = assert!(std::mem::offset_of!(ImageInfo, family_indices) == 72);
+
+    struct Owned(usize);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            unsafe { release(self.0); }
+        }
+    }
+
+    pub struct Interop {
+        device: Owned,
+        surface: Owned,
+    }
+
+    impl Interop {
+        pub unsafe fn surface(texture: usize, width: u32, height: u32)
+            -> Result<(Self, [u64; 6], VkRelayImage), CUerror>
+        {
+            let mut surface = Owned(0);
+            if query(texture, &SURFACE, &mut surface.0) != 0 || surface.0 == 0 {
+                return Err(CUerror::NOT_SUPPORTED);
+            }
+            let mut base = Owned(0);
+            if invoke!(surface.0,3,(*mut usize)->i32,&mut base.0) != 0 || base.0 == 0 {
+                return Err(CUerror::NOT_SUPPORTED);
+            }
+            let mut device = Owned(0);
+            if query(base.0, &DEVICE1, &mut device.0) != 0 || device.0 == 0 {
+                return Err(CUerror::NOT_SUPPORTED);
+            }
+            let (mut instance, mut physical, mut logical, mut queue) = (0u64, 0u64, 0u64, 0u64);
+            let (mut index, mut family) = (u32::MAX, u32::MAX);
+            invoke!(device.0,3,(*mut u64,*mut u64,*mut u64)->(),&mut instance,&mut physical,&mut logical);
+            invoke!(device.0,9,(*mut u64,*mut u32,*mut u32)->(),&mut queue,&mut index,&mut family);
+            if [instance, physical, logical, queue].contains(&0) || index == u32::MAX || family == u32::MAX {
+                return Err(CUerror::NOT_SUPPORTED);
+            }
+            let mut info = ImageInfo {kind:14, ..ImageInfo::default()};
+            let (mut handle, mut layout) = (0u64, 0u32);
+            let hr = invoke!(surface.0,4,(*mut u64,*mut u32,*mut ImageInfo)->i32,&mut handle,&mut layout,&mut info);
+            if hr != 0 || handle == 0 || layout == 0 || info.image_type != 1 || info.depth != 1 ||
+                (info.width,info.height) != (width,height) || (info.levels,info.layers,info.samples) != (1,1,1)
+                || info.usage & 3 != 3 || info.sharing != 0
+            {
+                return Err(CUerror::NOT_SUPPORTED);
+            }
+            let image = VkRelayImage {handle:[handle as u32, (handle >> 32) as u32],
+                layout, format:info.format, width, height};
+            Ok((Self {device, surface}, [instance, physical, logical, queue, u64::from(family), u64::from(index)], image))
+        }
+
+        pub unsafe fn submit<T>(&self, layout: u32, submit: impl FnOnce() -> T) -> T {
+            let color = [1u32, 0, 1, 0, 1];
+            let hint = if layout == 1 { 6 } else { 1 };
+            let device = self.device.0;
+            invoke!(device,5,(usize,*const u32,u32,u32)->(),self.surface.0,color.as_ptr(),hint,layout);
+            invoke!(device,6,()->(),);
+            invoke!(device,7,()->(),);
+            let result = submit();
+            invoke!(device,8,()->(),);
+            result
+        }
+    }
+}

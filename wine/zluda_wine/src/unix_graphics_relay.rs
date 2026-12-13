@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Native CUDA array adapters for the shared Vulkan flag and return timeline.
+use super::{bokeh::{wait_native_return, Hip, ImportLog, ReturnEvent}, bokeh_gate::Gate, native_vk::Pair, *};
+use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_relay_protocol as relay};
+use std::{collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, Ordering}};
+
+const FAILED: i32 = 999;
+const DEVICE_MEMORY: CUmemorytype = CUmemorytype(2);
+
+struct Resource {
+    pair: Pair,
+    hip: Hip,
+    gate: Option<Gate>,
+    input: (usize, u64),
+    output: (usize, u64),
+    context: usize,
+    scratch: u64,
+    array: u64,
+    width: u32,
+    height: u32,
+    epoch: u32,
+    stream: Option<(u64, std::thread::ThreadId)>,
+    oracle: bool,
+    log: ImportLog,
+}
+
+static RESOURCES: Mutex<BTreeMap<u64, Resource>> = Mutex::new(BTreeMap::new());
+static NEXT_RESOURCE: Mutex<u64> = Mutex::new(1);
+static TOKEN: AtomicU32 = AtomicU32::new(1);
+
+unsafe fn current_context() -> Result<usize, i32> {
+    let mut context = 0usize;
+    native("cuCtxGetCurrent", &[mutable(&mut context)])?;
+    if context == 0 { return Err(INVALID_CONTEXT); }
+    Ok(context)
+}
+
+impl Resource {
+    fn bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 16
+    }
+
+    unsafe fn new(request: &relay::ArrayRequest) -> Result<Self, i32> {
+        let image = request.image;
+        // The accepted view is a single non-multisampled colour image. PE
+        // checked the public descriptor and those transfer usages.
+        let bytes = usize::try_from(u64::from(image.width) * u64::from(image.height))
+            .ok().and_then(|pixels| pixels.checked_mul(16))
+            .filter(|bytes| (16..=16 * 1024 * 1024).contains(bytes)).ok_or(INVALID)?;
+        if image.format != 109 || image.image() == 0 || image.layout == 0 || request.array == 0 {
+            return Err(UNSUPPORTED);
+        }
+        let context = current_context()?;
+        let log = ImportLog::open();
+        let hip = Hip::load(&log)?;
+        let extent = (bytes as u64).div_ceil(65536) * 65536;
+        let (pair, [input, output, flag], pci) = Pair::new(&request.client, [image; 2], extent)?;
+        hip.verify_device(pci, Some(&log))?;
+        let mut resource = Self { pair, hip, gate:None, input:(0,0), output:(0,0), context,
+            scratch:0, array:request.array, width:image.width, height:image.height, epoch:0, stream:None,
+            oracle:relay::oracle(), log };
+        let result = (|| {
+            native("cuMemAlloc_v2", &[mutable(&mut resource.scratch), bytes as u64])?;
+            resource.input = hip.import_external(input.as_raw_fd(), extent, "payload", &resource.log)?;
+            resource.output = hip.import_external(output.as_raw_fd(), extent, "output", &resource.log)?;
+            resource.gate = Some(Gate::import(&flag, resource.scratch, hip, bytes, false, true, &resource.log)?);
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = resource.close();
+            return Err(error);
+        }
+        Ok(resource)
+    }
+
+    unsafe fn array_copy(&self, stream: u64, upload: bool) -> Answer {
+        // CUDA_MEMCPY2D is a same-process POD record, with every unnamed
+        // reserved field and unused union representation zero-initialized.
+        let mut copy: CUDA_MEMCPY2D = std::mem::zeroed();
+        copy.WidthInBytes = self.width as usize * 16;
+        copy.Height = self.height as usize;
+        if upload {
+            copy.srcMemoryType = DEVICE_MEMORY;
+            copy.srcDevice = crate::unixlib::unpack(self.scratch);
+            copy.srcPitch = copy.WidthInBytes;
+            copy.dstMemoryType = CUmemorytype(3);
+            copy.dstArray = self.array as _;
+        } else {
+            copy.srcMemoryType = CUmemorytype(3);
+            copy.srcArray = self.array as _;
+            copy.dstMemoryType = DEVICE_MEMORY;
+            copy.dstDevice = crate::unixlib::unpack(self.scratch);
+            copy.dstPitch = copy.WidthInBytes;
+        }
+        native("cuMemcpy2DAsync_v2", &[address(&copy), stream])
+    }
+
+    unsafe fn upload(&mut self, stream: u64, reference: u64) -> Answer {
+        self.stream = Some((stream, std::thread::current().id()));
+        let gate = self.gate.as_mut().ok_or(FAILED)?;
+        gate.arm(self.epoch)?;
+        gate.bind()?;
+        gate.enqueue_on(self.input.1, stream as usize)?;
+        gate.submitted();
+        if self.epoch == 1 || self.oracle {
+            // Initialize the first array snapshot from a confirmed producer.
+            // Subsequent product maps use the stream only.
+            native("cuStreamSynchronize", &[stream])?;
+            self.gate.as_mut().ok_or(FAILED)?.verify_after_sync()?;
+        }
+        self.array_copy(stream, true)?;
+        if self.oracle {
+            self.array_copy(stream, false)?;
+            native("cuStreamSynchronize", &[stream])?;
+            self.compare(reference)?;
+            self.gate.as_mut().ok_or(FAILED)?.compared();
+        }
+        Ok(())
+    }
+
+    unsafe fn compare(&self, reference: u64) -> Answer {
+        if !self.oracle || reference == 0 || reference.checked_add(self.bytes() as u64).is_none() {
+            return Err(INVALID);
+        }
+        let mut actual = vec![0u8; self.bytes()];
+        native("cuMemcpyDtoH_v2", &[actual.as_mut_ptr() as u64, self.scratch, self.bytes() as u64])?;
+        let expected = std::slice::from_raw_parts(reference as *const u8, self.bytes());
+        if actual == expected { Ok(()) } else { Err(FAILED) }
+    }
+
+    unsafe fn return_epoch(&mut self, stream: u64, publish: bool) -> Answer {
+        let (mapped_stream, thread) = self.stream.ok_or(INVALID)?;
+        if stream != mapped_stream || (stream == 2 && thread != std::thread::current().id()) {
+            return Err(UNSUPPORTED);
+        }
+        if publish { self.array_copy(stream, false)?; }
+        let gate = self.gate.as_mut().ok_or(FAILED)?;
+        if publish {
+            gate.publish_on(self.epoch, self.scratch, self.output.1, self.oracle, stream as usize)?;
+        } else {
+            gate.finish_read_only(self.epoch)?;
+        }
+        let token = TOKEN.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |token| token.checked_add(1)).map_err(|_| OOM)?;
+        let mut device = -1i32;
+        native("cuCtxGetDevice", &[mutable(&mut device)])?;
+        ReturnEvent::record(token, device, stream as usize)?;
+        if let Err(error) = self.pair.post(self.epoch, token, gate.poll_record(self.epoch)) {
+            let _ = wait_native_return(token, || ());
+            return Err(error);
+        }
+        if self.oracle { self.pair.check(self.epoch, token)?; }
+        self.stream = None;
+        Ok(())
+    }
+
+    unsafe fn close(&mut self) -> Answer {
+        if self.epoch != 0 { native("cuCtxSynchronize", &[])?; }
+        self.pair.drain()?;
+        if let Some(gate) = &mut self.gate {
+            gate.abandon_after_context_sync();
+            gate.close()?;
+            self.gate = None;
+        }
+        for (import, mapped) in [&mut self.output, &mut self.input] {
+            if *mapped != 0 {
+                if (self.hip.free)(*mapped) != 0 { return Err(FAILED); }
+                *mapped = 0;
+            }
+            if *import != 0 {
+                if (self.hip.destroy)(*import) != 0 { return Err(FAILED); }
+                *import = 0;
+            }
+        }
+        if self.scratch != 0 {
+            native("cuMemFree_v2", &[self.scratch])?;
+            self.scratch = 0;
+        }
+        Ok(())
+    }
+}
+
+unsafe fn operate(call: &mut unixlib::Call) -> Answer {
+    if !relay::enabled() { return Err(UNSUPPORTED); }
+    let [operation, id, a, b, ..] = call.args;
+    let mut resources = RESOURCES.lock().map_err(|_| FAILED)?;
+    if operation == relay::PREPARE {
+        if id == 0 || resources.len() == 256 { return Err(INVALID); }
+        let mut next = NEXT_RESOURCE.lock().map_err(|_| FAILED)?;
+        let id_out = *next;
+        *next = next.checked_add(1).ok_or(OOM)?;
+        let request = std::ptr::read_unaligned(id as *const relay::ArrayRequest);
+        let resource = Resource::new(&request)?;
+        resource.log.record("array.register", 0, format_args!(
+            "resource={id_out} bytes={} width={} height={}", resource.bytes(), resource.width, resource.height));
+        resources.insert(id_out, resource);
+        call.args[1] = id_out;
+        return Ok(());
+    }
+    let resource = resources.get_mut(&id).ok_or(INVALID_HANDLE)?;
+    if current_context()? != resource.context { return Err(INVALID_CONTEXT); }
+    let result = match operation {
+        relay::RELEASE => {
+            let epoch = resource.epoch.checked_add(1).ok_or(FAILED)?;
+            resource.pair.release(epoch)?;
+            resource.epoch = epoch;
+            call.args[2] = u64::from(epoch);
+            Ok(())
+        }
+        relay::UPLOAD => resource.upload(a, b),
+        relay::RETURN => resource.return_epoch(a, b != 0),
+        relay::ACQUIRE => resource.pair.acquire(resource.epoch, a != 0),
+        relay::COMPARE_OUTPUT => resource.compare(a),
+        relay::CLOSE => resource.close(),
+        _ => Err(INVALID),
+    };
+    if resource.oracle || result.is_err() {
+        resource.log.record("array.operation", result.as_ref().err().copied().unwrap_or(0), format_args!(
+            "resource={id} operation={operation} epoch={} publish={}", resource.epoch, b != 0));
+    }
+    if operation == relay::CLOSE && result.is_ok() { resources.remove(&id); }
+    result
+}
+
+pub(crate) unsafe fn dispatch(call: &mut unixlib::Call) -> Result<(), CUerror> {
+    if let Err(code) = operate(call) { return unixlib::result(code as u32); }
+    call.result = 0;
+    Ok(())
+}
+
+// A live pair holds a HIP event and Vulkan buffers owned by this CUDA context.
+// Refuse teardown until the experiment's resources have been unregistered.
+pub(crate) fn blocks_context_destroy(call: &unixlib::Call) -> bool {
+    if !relay::enabled() { return false; }
+    const DESTROY: u64 = unixlib::function_id("cuCtxDestroy");
+    const DESTROY_V2: u64 = unixlib::function_id("cuCtxDestroy_v2");
+    const DETACH: u64 = unixlib::function_id("cuCtxDetach");
+    const PRIMARY_RELEASE: u64 = unixlib::function_id("cuDevicePrimaryCtxRelease");
+    const PRIMARY_RELEASE_V2: u64 = unixlib::function_id("cuDevicePrimaryCtxRelease_v2");
+    const PRIMARY_RESET: u64 = unixlib::function_id("cuDevicePrimaryCtxReset");
+    const PRIMARY_RESET_V2: u64 = unixlib::function_id("cuDevicePrimaryCtxReset_v2");
+    match call.function {
+        DESTROY | DESTROY_V2 | DETACH => RESOURCES.lock().map_or(true, |resources|
+            resources.values().any(|resource| resource.context == call.args[0] as usize)),
+        PRIMARY_RELEASE | PRIMARY_RELEASE_V2 | PRIMARY_RESET | PRIMARY_RESET_V2 =>
+            RESOURCES.lock().map_or(true, |resources| !resources.is_empty()),
+        _ => false,
+    }
+}

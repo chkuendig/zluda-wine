@@ -45,7 +45,7 @@ unsafe extern "C" fn locate_win32u(info: *const PhdrName, size: usize, out: *mut
 
 type WineQuery = unsafe extern "C" fn(u32, *const u64, *mut u64) -> i32;
 
-unsafe fn wine_query(client: &[u32; 6], log: &ImportLog) -> Result<[u64; 5], i32> {
+unsafe fn wine_query(client: &[u64; 6], log: &ImportLog) -> Result<[u64; 5], i32> {
     // Proton loads win32u from its architecture-specific Unix payload.
     // Keep the module reference only after a compatible ABI has answered.
     static QUERY: Mutex<Option<WineQuery>> = Mutex::new(None);
@@ -70,7 +70,6 @@ unsafe fn wine_query(client: &[u32; 6], log: &ImportLog) -> Result<[u64; 5], i32
         std::mem::transmute::<*mut c_void, WineQuery>(symbol)
     };
     let mut native = [0; 5];
-    let client = client.map(u64::from);
     let status = query(1, client.as_ptr(), native.as_mut_ptr());
     if status != 0 || native.contains(&0) {
         if !module.is_null() { dlclose(module); }
@@ -100,7 +99,7 @@ struct NativeDevice {
 }
 
 impl NativeDevice {
-    unsafe fn load(client: &[u32; 6], log: &ImportLog) -> Result<Self, i32> {
+    unsafe fn load(client: &[u64; 6], log: &ImportLog) -> Result<Self, i32> {
         let native = log.result("native.wine_query", wine_query(client, log))?;
         let static_fn = ash::StaticFn {
             get_instance_proc_addr: std::mem::transmute::<u64, vk::PFN_vkGetInstanceProcAddr>(native[4]),
@@ -125,7 +124,7 @@ impl NativeDevice {
         let queue = vk::Queue::from_raw(native[3]);
         log.record("native.device", 0, format_args!("pci={pci:08x} family={} index={} opaque_fd=1",
             client[4], client[5]));
-        Ok(Self { device, instance, physical, queue, family: client[4], pci })
+        Ok(Self { device, instance, physical, queue, family: u32::try_from(client[4]).map_err(|_| INVALID)?, pci })
     }
 
     unsafe fn shared(&self, bytes: u64, zero_flag: bool, buffer: &mut Buffer, log: &ImportLog)
@@ -294,15 +293,15 @@ pub(super) struct Pair {
 }
 
 impl Pair {
-    pub(super) unsafe fn new(request: &VkPairRequest, extent: u64)
+    pub(super) unsafe fn new(client: &[u64; 6], images: [VkRelayImage; 2], extent: u64)
         -> Result<(Self, [OwnedFd; 3], u32), i32>
     {
         let log = ImportLog::open();
-        let vk = NativeDevice::load(&request.client, &log)?;
+        let vk = NativeDevice::load(client, &log)?;
         let pci = vk.pci;
         let mut pair = Self { vk, input: Buffer::default(), output: Buffer::default(),
             flag: Buffer::default(), ready: vk::Semaphore::null(), returned: vk::Semaphore::null(),
-            commands: vk::CommandPool::null(), slots: Default::default(), images: request.images,
+            commands: vk::CommandPool::null(), slots: Default::default(), images,
             worker: None, epoch: 0, posted: 0, acquired: 0, safe_to_destroy: true, log };
         let input = pair.vk.shared(extent, false, &mut pair.input, &pair.log)?;
         let output = pair.vk.shared(extent, false, &mut pair.output, &pair.log)?;
@@ -469,7 +468,7 @@ impl Pair {
 
     // This submit stays ahead of every subsequent DXVK consumer. In the
     // normal path the queue waits on the epoch; the PE thread never does.
-    pub(super) unsafe fn acquire(&mut self, epoch: u32) -> Answer {
+    pub(super) unsafe fn acquire(&mut self, epoch: u32, publish: bool) -> Answer {
         self.healthy()?;
         if self.posted != epoch || self.acquired.checked_add(1) != Some(epoch) { return Err(INVALID); }
         let i = Self::slot(epoch);
@@ -482,7 +481,7 @@ impl Pair {
             vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[],
             &[self.ownership(&self.input, false), self.ownership(&self.output, false),
               self.ownership(&self.flag, false)], &[]);
-        self.image_copy(command, self.images[1], self.output.buffer, false);
+        if publish { self.image_copy(command, self.images[1], self.output.buffer, false); }
         vk_result(device.end_command_buffer(command))?;
         let semaphores = [self.returned];
         let values = [u64::from(epoch)];

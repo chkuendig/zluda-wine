@@ -27,7 +27,7 @@ pub(super) fn without_oracle() -> bool {
         .iter().all(|&(key, value)| std::env::var_os(key).is_some_and(|actual| actual == value)))
 }
 const FAILED: i32 = 999;
-const RETURN_SLOTS: usize = 24;
+const RETURN_SLOTS: usize = 256;
 
 pub(super) fn async_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -36,7 +36,7 @@ pub(super) fn async_enabled() -> bool {
         .iter().all(|&(key, value)| std::env::var_os(key).is_some_and(|actual| actual == value)))
 }
 
-struct ReturnEvent {
+pub(super) struct ReturnEvent {
     token: u32,
     device: i32,
     event: usize,
@@ -50,7 +50,7 @@ const HIP_EVENT_SYSTEM_RELEASE: u32 = 0x8000_0002; // HIP 7.2.4 ReleaseToSystem 
 const HIP_ERROR_NOT_READY: i32 = 600;
 
 impl ReturnEvent {
-    unsafe fn record(token: u32, device: i32) -> Answer {
+    pub(super) unsafe fn record(token: u32, device: i32, stream: usize) -> Answer {
         let mut pending = RETURN_EVENTS.lock().map_err(|_| FAILED)?;
         if token == 0 || pending.len() == RETURN_SLOTS || pending.iter().any(|job| job.token==token) {
             return Err(INVALID);
@@ -67,7 +67,7 @@ impl ReturnEvent {
         let mut job = Self { token, device, event: 0, set_device: hip_fn!("hipSetDevice"),
             query: hip_fn!("hipEventQuery"), destroy: hip_fn!("hipEventDestroy") };
         if create(&mut job.event, HIP_EVENT_SYSTEM_RELEASE) != 0 || job.event == 0 { return Err(FAILED); }
-        if record(job.event, 0) != 0 {
+        if record(job.event, stream) != 0 {
             (job.destroy)(job.event);
             return Err(FAILED);
         }
@@ -144,7 +144,9 @@ pub(super) struct ImportLog(Option<File>);
 
 impl ImportLog {
     pub(super) fn open() -> Self {
-        Self(std::env::var_os("ZLUDA_WINE_BOKEH_IMPORT_LOG").and_then(|mut path| {
+        let path = std::env::var_os("ZLUDA_WINE_BOKEH_IMPORT_LOG")
+            .or_else(|| std::env::var_os("ZLUDA_WINE_GRAPHICS_RELAY_LOG"));
+        Self(path.and_then(|mut path| {
             if !std::path::Path::new(&path).is_absolute() { return None; }
             path.push(format!(".{}", std::process::id()));
             OpenOptions::new().create(true).append(true).mode(0o600).open(path).ok()
@@ -202,7 +204,7 @@ pub(super) struct Hip {
 }
 
 impl Hip {
-    unsafe fn load(log: &ImportLog) -> Result<Self, i32> {
+    pub(super) unsafe fn load(log: &ImportLog) -> Result<Self, i32> {
         // Resolve from the same backend library's dependency closure as
         // ordinary CUDA calls. A second ROCm loader would split device state.
         macro_rules! symbol {
@@ -255,7 +257,7 @@ impl Hip {
         Ok((imported, mapped))
     }
 
-    unsafe fn verify_device(&self, expected_pci: u32, log: Option<&ImportLog>) -> Answer {
+    pub(super) unsafe fn verify_device(&self, expected_pci: u32, log: Option<&ImportLog>) -> Answer {
         let mut active: i32 = -1;
         let mut cuda: i32 = -1;
         let context_device = native("cuCtxGetDevice", &[mutable(&mut cuda)]);
@@ -482,7 +484,7 @@ impl State {
                 let polls = alias.gate.as_ref().and_then(|gate| gate.poll_record(epoch));
                 pair.post(epoch, args[3], polls)
             }
-            NATIVE_VK_ACQUIRE => pair.acquire(epoch),
+            NATIVE_VK_ACQUIRE => pair.acquire(epoch, true),
             NATIVE_VK_CHECK if !without_oracle() => pair.check(epoch, args[3]),
             _ => Err(INVALID),
         }
@@ -512,10 +514,10 @@ impl State {
         aliases.try_reserve(1).map_err(|_| OOM)?;
         let log = ImportLog::open();
         let (pair, [input, output, flag], pci) = log.result("native.prepare",
-            native_vk::Pair::new(&request, extent))?;
+            native_vk::Pair::new(&request.client.map(u64::from), request.images, extent))?;
         let mut alias = Alias::import(input, offset, pci, bytes, extent, read_write, &log)?;
         let result = (|| {
-            alias.gate = Some(Gate::import(&flag, destination, alias.hip, bytes, read_write, &log)?);
+            alias.gate = Some(Gate::import(&flag, destination, alias.hip, bytes, read_write && !without_oracle(), async_enabled(), &log)?);
             let (imported, mapped) = alias.hip.import_external(output.as_raw_fd(), extent, "output", &log)?;
             alias.output = Some(Output { offset: request.output_offset, imported, mapped });
             Ok(())
@@ -593,7 +595,7 @@ impl State {
         let mut alias = log.result("payload.import",
             Alias::import(payload, offset, args[2], bytes, extent, read_write, &log))?;
         if let Some(fd) = flag {
-            match log.result("flag.import", Gate::import(&fd, destination, alias.hip, bytes, read_write, &log)) {
+            match log.result("flag.import", Gate::import(&fd, destination, alias.hip, bytes, read_write && !without_oracle(), async_enabled(), &log)) {
                 Ok(gate) => alias.gate = Some(gate),
                 Err(error) => {
                     let _ = alias.close();
@@ -643,7 +645,7 @@ impl State {
                     if !used || alias.gate.is_none() { return Err(INVALID); }
                     let mut device = -1;
                     if (alias.hip.get_device)(&mut device) != 0 || device < 0 { return Err(FAILED); }
-                    ReturnEvent::record(if args[4] == 0 { args[2] } else { args[4] }, device)?;
+                    ReturnEvent::record(if args[4] == 0 { args[2] } else { args[4] }, device, 0)?;
                 }
                 write32(args[1], u32::from(used));
                 Ok(())

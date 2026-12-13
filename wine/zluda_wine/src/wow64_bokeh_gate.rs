@@ -212,15 +212,16 @@ pub(super) struct Gate {
 
 impl Gate {
     pub(super) unsafe fn import(
-        fd: &impl AsRawFd, destination: u64, hip: Hip, bytes: usize, read_write: bool, log: &ImportLog,
+        fd: &impl AsRawFd, destination: u64, hip: Hip, bytes: usize, snapshot: bool,
+        publication: bool, log: &ImportLog,
     ) -> Result<Self, i32> {
         let mut this = Self {
             api: log.result("flag.resolve", Api::resolve(log))?, handle: 0, flag: 0, hip, completion: 0,
             module: 0, kernel: 0, publish_kernel: 0, destination, bytes, snapshot: 0,
             max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle, polls: None,
         };
-        let result = log.result("flag.init", this.init(fd, log)).and_then(|()| {
-            if read_write && !super::bokeh::without_oracle() {
+        let result = log.result("flag.init", this.init(fd, publication, log)).and_then(|()| {
+            if snapshot {
                 log.result("flag.oracle_snapshot", native("cuMemAlloc_v2",
                     &[mutable(&mut this.snapshot), bytes as u64]))?;
             }
@@ -233,7 +234,7 @@ impl Gate {
         Ok(this)
     }
 
-    unsafe fn init(&mut self, fd: &impl AsRawFd, log: &ImportLog) -> Answer {
+    unsafe fn init(&mut self, fd: &impl AsRawFd, publication: bool, log: &ImportLog) -> Answer {
         let mut device = -1i32;
         log.result("flag.cuCtxGetDevice", native("cuCtxGetDevice", &[mutable(&mut device)]))?;
         let mut khz = 0;
@@ -242,12 +243,18 @@ impl Gate {
             "device={device} attribute={DECK_HIP_WALLCLOCK_KHZ} khz={khz} expected_khz=100000"))?;
         if khz != 100000 { return Err(UNSUPPORTED); }
         self.max_ticks = u64::try_from(khz).map_err(|_| UNSUPPORTED)? * 50;
-        let image = log.result("compiler.compile", compile(log))?;
+        static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
+        let image = if let Some(image) = IMAGE.get() {
+            image
+        } else {
+            let image = log.result("compiler.compile", compile(log))?;
+            IMAGE.get_or_init(|| image)
+        };
         let status = (self.api.load)(&mut self.module, image.as_ptr());
         checked(log, "compiler.hipModuleLoadData", status, format_args!("bytes={}", image.len()))?;
         let status = (self.api.function)(&mut self.kernel, self.module, c"copy_bokeh_after_epoch".as_ptr());
         checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=copy_bokeh_after_epoch"))?;
-        if super::bokeh::async_enabled() {
+        if publication {
             let status = (self.api.function)(&mut self.publish_kernel, self.module, c"publish_bokeh_epoch".as_ptr());
             checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=publish_bokeh_epoch"))?;
         }
@@ -299,9 +306,12 @@ impl Gate {
     }
 
     pub(super) unsafe fn enqueue(&mut self, source: u64, stream: usize) -> Answer {
-        let Epoch::Armed(epoch, true) = self.epoch else { return Err(INVALID); };
-        // This witness has only the measured legacy Bokeh default stream.
         if stream != 0 { return Err(UNSUPPORTED); }
+        self.enqueue_on(source, stream)
+    }
+
+    pub(super) unsafe fn enqueue_on(&mut self, source: u64, stream: usize) -> Answer {
+        let Epoch::Armed(epoch, true) = self.epoch else { return Err(INVALID); };
         let args = [
             self.flag + FLAG_OFFSET, u64::from(epoch), self.max_ticks, source, self.destination,
             self.completion, (self.bytes / 4) as u64, self.snapshot,
@@ -351,15 +361,26 @@ impl Gate {
     }
 
     pub(super) unsafe fn publish(&mut self, epoch: u32, source: u64, output: u64, oracle: bool) -> Answer {
-        let expected = if oracle { Epoch::Compared(epoch) } else { Epoch::Launched(epoch) };
-        if self.publish_kernel == 0 || self.epoch != expected {
-            return Err(INVALID);
-        }
+        self.publish_on(epoch, source, output, oracle, 0)
+    }
+
+    pub(super) unsafe fn publish_on(&mut self, epoch: u32, source: u64, output: u64, oracle: bool, stream: usize) -> Answer {
+        let ready = if oracle { self.epoch == Epoch::Compared(epoch) } else {
+            matches!(self.epoch, Epoch::Launched(value) | Epoch::Verified(value) if value == epoch)
+        };
+        if self.publish_kernel == 0 || !ready { return Err(INVALID); }
         let words = (self.bytes / 4) as u32;
         let args = [self.completion, u64::from(epoch), source, output, u64::from(words)];
         let mut pointers = args.each_ref().map(|arg| std::ptr::from_ref(arg).cast_mut().cast::<c_void>());
-        check((self.api.launch)(self.publish_kernel, words.div_ceil(256), 1, 1, 256, 1, 1, 0, 0,
+        check((self.api.launch)(self.publish_kernel, words.div_ceil(256), 1, 1, 256, 1, 1, 0, stream,
             pointers.as_mut_ptr(), std::ptr::null_mut()))?;
+        self.epoch = Epoch::Idle;
+        Ok(())
+    }
+
+    pub(super) fn finish_read_only(&mut self, epoch: u32) -> Answer {
+        if !matches!(self.epoch, Epoch::Launched(value) | Epoch::Verified(value) | Epoch::Compared(value)
+            if value == epoch) { return Err(INVALID); }
         self.epoch = Epoch::Idle;
         Ok(())
     }
