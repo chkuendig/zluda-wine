@@ -2,12 +2,39 @@
 //! Verification path for one read-only D3D10 texture. Only the pitched
 //! texture setter may see the HIP-managed alias.
 use super::{bokeh_gate::Gate, ops::ArrayDescriptor, *};
+use std::{fmt, fs::{File, OpenOptions}, io::Write, os::unix::fs::OpenOptionsExt};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const BYTES: usize = 640 * 400 * 4;
 const PITCH: u32 = 640 * 4;
 const EXTENT: u64 = 1 << 20;
 const FAILED: i32 = 999;
+
+pub(super) struct ImportLog(Option<File>);
+
+impl ImportLog {
+    fn open() -> Self {
+        Self(std::env::var_os("ZLUDA_WINE_BOKEH_IMPORT_LOG").and_then(|mut path| {
+            if !std::path::Path::new(&path).is_absolute() { return None; }
+            path.push(format!(".{}", std::process::id()));
+            OpenOptions::new().create(true).append(true).mode(0o600).open(path).ok()
+        }))
+    }
+
+    pub(super) fn enabled(&self) -> bool { self.0.is_some() }
+
+    pub(super) fn record(&self, stage: &str, status: i32, fields: fmt::Arguments<'_>) {
+        if let Some(mut file) = &self.0 {
+            let row = format!("BOKEH_IMPORT stage={stage} status={status} {fields}\n");
+            let _ = file.write_all(row.as_bytes());
+        }
+    }
+
+    pub(super) fn result<T>(&self, stage: &str, result: Result<T, i32>) -> Result<T, i32> {
+        self.record(stage, result.as_ref().err().copied().unwrap_or(0), format_args!(""));
+        result
+    }
+}
 
 #[repr(C)]
 struct HipHandleDesc {
@@ -44,13 +71,16 @@ struct Hip {
 }
 
 impl Hip {
-    unsafe fn load() -> Result<Self, i32> {
+    unsafe fn load(log: &ImportLog) -> Result<Self, i32> {
         // Resolve from the same backend library's dependency closure as
         // ordinary CUDA calls. A second ROCm loader would split device state.
         macro_rules! symbol {
             ($name:literal) => {
                 std::mem::transmute(crate::unix_wrappers::symbol(concat!($name, "\0").as_bytes())
-                    .map_err(|_| UNSUPPORTED)?)
+                    .map_err(|error| {
+                        log.record("hip.symbol", error.0.get() as i32, format_args!("name={}", $name));
+                        UNSUPPORTED
+                    })?)
             };
         }
         Ok(Self {
@@ -64,24 +94,37 @@ impl Hip {
         })
     }
 
-    unsafe fn verify_device(&self, expected_pci: u32) -> Answer {
+    unsafe fn verify_device(&self, expected_pci: u32, log: Option<&ImportLog>) -> Answer {
         let mut active: i32 = -1;
         let mut cuda: i32 = -1;
-        native("cuCtxGetDevice", &[mutable(&mut cuda)])?;
-        let mut bus_id = [0i8; 32];
-        if (self.get_device)(&mut active) != 0 || active < 0 || active != cuda
-            || (self.bus_id)(bus_id.as_mut_ptr(), bus_id.len() as i32, active) != 0
-            || bus_id[12] != 0
-        {
-            return Err(UNSUPPORTED);
+        let context_device = native("cuCtxGetDevice", &[mutable(&mut cuda)]);
+        if let Some(log) = log {
+            log.record("device.cuCtxGetDevice", context_device.as_ref().err().copied().unwrap_or(0),
+                format_args!("cuda={cuda}"));
         }
-        let actual = std::slice::from_raw_parts(bus_id.as_ptr().cast::<u8>(), 12);
+        context_device?;
+        let mut bus_id = [0i8; 32];
         let domain = expected_pci >> 16;
         let bus = (expected_pci >> 8) & 0xff;
         let device = (expected_pci >> 3) & 0x1f;
         let function = expected_pci & 7;
         let expected = format!("{domain:04x}:{bus:02x}:{device:02x}.{function}");
-        if !actual.eq_ignore_ascii_case(expected.as_bytes()) {
+        let get_device = (self.get_device)(&mut active);
+        if let Some(log) = log {
+            log.record("device.hipGetDevice", get_device, format_args!("cuda={cuda} hip={active} expected={expected}"));
+        }
+        if get_device != 0 || active < 0 || active != cuda {
+            return Err(UNSUPPORTED);
+        }
+        let status = (self.bus_id)(bus_id.as_mut_ptr(), bus_id.len() as i32, active);
+        let actual = std::slice::from_raw_parts(bus_id.as_ptr().cast::<u8>(), bus_id.len());
+        let matches = status == 0 && bus_id[12] == 0 && actual[..12].eq_ignore_ascii_case(expected.as_bytes());
+        if let Some(log) = log {
+            let end = actual.iter().position(|&byte| byte == 0).unwrap_or(actual.len());
+            log.record("device.hipDeviceGetPCIBusId", status, format_args!(
+                "expected={expected} actual={:?} match={matches}", String::from_utf8_lossy(&actual[..end])));
+        }
+        if !matches {
             return Err(UNSUPPORTED);
         }
         Ok(())
@@ -108,11 +151,11 @@ pub(super) struct Alias {
 }
 
 impl Alias {
-    unsafe fn import(fd: OwnedFd, offset: u32, pci: u32) -> Result<Self, i32> {
-        let hip = Hip::load()?;
-        hip.verify_device(pci)?;
+    unsafe fn import(fd: OwnedFd, offset: u32, pci: u32, log: &ImportLog) -> Result<Self, i32> {
+        let hip = log.result("payload.resolve", Hip::load(log))?;
+        log.result("device.verify", hip.verify_device(pci, Some(log)))?;
         let mut readback = Vec::new();
-        readback.try_reserve_exact(BYTES).map_err(|_| OOM)?;
+        log.result("payload.readback", readback.try_reserve_exact(BYTES).map_err(|_| OOM))?;
         readback.resize(BYTES, 0);
         let desc = HipHandleDesc {
             kind: 1, // hipExternalMemoryHandleTypeOpaqueFd
@@ -123,12 +166,18 @@ impl Alias {
         };
         let mut imported = 0;
         // Pinned CLR borrows the FD for this call. OwnedFd closes it on exit.
-        if (hip.import)(&mut imported, &desc) != 0 || imported == 0 {
+        let status = (hip.import)(&mut imported, &desc);
+        log.record("payload.hipImportExternalMemory", status, format_args!(
+            "fd={} kind={} bytes={} flags={} nonnull={}", fd.as_raw_fd(), desc.kind, desc.size, desc.flags, imported != 0));
+        if status != 0 || imported == 0 {
             return Err(UNSUPPORTED);
         }
         let desc = HipBufferDesc { offset: 0, size: EXTENT, flags: 0, reserved: [0; 16] };
         let mut mapped = 0;
-        if (hip.map)(&mut mapped, imported, &desc) != 0 || mapped == 0 {
+        let status = (hip.map)(&mut mapped, imported, &desc);
+        log.record("payload.hipExternalMemoryGetMappedBuffer", status, format_args!(
+            "bytes={} offset={} nonnull={}", desc.size, desc.offset, mapped != 0));
+        if status != 0 || mapped == 0 {
             (hip.destroy)(imported);
             return Err(UNSUPPORTED);
         }
@@ -144,7 +193,7 @@ impl Alias {
         {
             return Err(INVALID);
         }
-        self.hip.verify_device(self.pci)?;
+        self.hip.verify_device(self.pci, None)?;
         let source = match &self.gate {
             Some(gate) => gate.comparison_address()?,
             None => self.mapped,
@@ -225,7 +274,7 @@ impl Alias {
         if self.compared || self.binding.is_some() {
             return Err(FAILED);
         }
-        self.hip.verify_device(self.pci)?;
+        self.hip.verify_device(self.pci, None)?;
         if let Some(gate) = &mut self.gate { gate.close()?; }
         if self.mapped != 0 {
             if (self.hip.free)(self.mapped) != 0 {
@@ -250,6 +299,9 @@ impl State {
         {
             return Err(UNSUPPORTED);
         }
+        let log = if op == C32_BOKEH_IMPORT_GATE { ImportLog::open() } else { ImportLog(None) };
+        log.record("begin", 0, format_args!("payload_fd={} pool_offset={} bdf={:08x} flag_fd={}",
+            args[0], args[1], args[2], args[3]));
         let owned_fd = |value| i32::try_from(value).ok().filter(|&fd| fd >= 3)
             .map(|fd| OwnedFd::from_raw_fd(fd));
         let payload = owned_fd(args[0]);
@@ -257,19 +309,22 @@ impl State {
             owned_fd(args[3])
         } else { None };
         if op == C32_BOKEH_IMPORT_GATE && (flag.is_none() || args[2] == 0) {
+            log.record("arguments", UNSUPPORTED, format_args!(""));
             return Err(UNSUPPORTED);
         }
-        self.prepare()?;
-        self.current_context()?;
+        log.result("context.prepare", self.prepare())?;
+        log.result("context.current", self.current_context())?;
         let offset = args[1];
-        let destination = self.translate(offset, BYTES as u32)?;
+        let destination = log.result("context.translate", self.translate(offset, BYTES as u32))?;
         // One resource and one CUDA context in this experiment.
         if self.contexts.iter().any(|context| context.bokeh.is_some()) {
+            log.record("context.resource_exists", UNSUPPORTED, format_args!(""));
             return Err(UNSUPPORTED);
         }
-        let mut alias = Alias::import(payload.ok_or(INVALID)?, offset, args[2])?;
+        let payload = log.result("arguments.payload_fd", payload.ok_or(INVALID))?;
+        let mut alias = log.result("payload.import", Alias::import(payload, offset, args[2], &log))?;
         if let Some(fd) = flag {
-            match Gate::import(&fd, destination) {
+            match log.result("flag.import", Gate::import(&fd, destination, &log)) {
                 Ok(gate) => alias.gate = Some(gate),
                 Err(error) => {
                     let _ = alias.close();
@@ -278,6 +333,7 @@ impl State {
             }
         }
         self.context_mut().bokeh = Some(alias);
+        log.record("ready", 0, format_args!(""));
         Ok(())
     }
 
@@ -287,7 +343,7 @@ impl State {
             .ok_or(INVALID_HANDLE)?;
         match op {
             C32_BOKEH_ARM => {
-                alias.hip.verify_device(alias.pci)?;
+                alias.hip.verify_device(alias.pci, None)?;
                 alias.gate.as_mut().ok_or(INVALID)?.arm(args[1])
             }
             C32_BOKEH_COMPARE => alias.compare(args[1]),
