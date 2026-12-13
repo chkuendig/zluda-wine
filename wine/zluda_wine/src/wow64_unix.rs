@@ -332,6 +332,11 @@ unsafe extern "C" fn dispatch32(pointer: *mut c_void) -> i32 {
         return 0;
     }
     if !crate::unix_wrappers::enabled() { call.result = UNSUPPORTED; return 0; }
+    // The return worker must not stall unrelated WoW64 work on the state lock.
+    if call.opcode == C32_BOKEH_WAIT_RETURN {
+        call.result = bokeh::wait_return(call.args[0]).err().unwrap_or(0);
+        return 0;
+    }
     call.result = match STATE.get_or_init(|| Mutex::new(State::default())).lock() {
         Ok(mut state) => state.dispatch(call.opcode, &call.args).err().unwrap_or(0),
         Err(_) => 999,

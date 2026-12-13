@@ -4,11 +4,67 @@
 use super::{bokeh_gate::Gate, ops::ArrayDescriptor, *};
 use std::{fmt, fs::{File, OpenOptions}, io::Write, os::unix::fs::OpenOptionsExt};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 const BYTES: usize = 640 * 400 * 4;
 const PITCH: u32 = 640 * 4;
 const EXTENT: u64 = 1 << 20;
 const FAILED: i32 = 999;
+
+struct ReturnEvent {
+    epoch: u32,
+    device: i32,
+    event: usize,
+    set_device: unsafe extern "C" fn(i32) -> i32,
+    query: unsafe extern "C" fn(usize) -> i32,
+    destroy: unsafe extern "C" fn(usize) -> i32,
+}
+
+static RETURN_EVENT: Mutex<Option<ReturnEvent>> = Mutex::new(None);
+const HIP_EVENT_SYSTEM_RELEASE: u32 = 0x8000_0002; // HIP 7.2.4 ReleaseToSystem | DisableTiming
+const HIP_ERROR_NOT_READY: i32 = 600;
+
+impl ReturnEvent {
+    unsafe fn record(epoch: u32, device: i32) -> Answer {
+        let mut pending = RETURN_EVENT.lock().map_err(|_| FAILED)?;
+        if epoch == 0 || pending.is_some() { return Err(INVALID); }
+        macro_rules! hip_fn {
+            ($name:literal) => {
+                std::mem::transmute(crate::unix_wrappers::symbol(concat!($name, "\0").as_bytes())
+                    .map_err(|_| UNSUPPORTED)?)
+            };
+        }
+        let create: unsafe extern "C" fn(*mut usize, u32) -> i32 = hip_fn!("hipEventCreateWithFlags");
+        let record: unsafe extern "C" fn(usize, usize) -> i32 = hip_fn!("hipEventRecord");
+        let mut job = Self { epoch, device, event: 0, set_device: hip_fn!("hipSetDevice"),
+            query: hip_fn!("hipEventQuery"), destroy: hip_fn!("hipEventDestroy") };
+        if create(&mut job.event, HIP_EVENT_SYSTEM_RELEASE) != 0 || job.event == 0 { return Err(FAILED); }
+        if record(job.event, 0) != 0 {
+            (job.destroy)(job.event);
+            return Err(FAILED);
+        }
+        *pending = Some(job);
+        Ok(())
+    }
+}
+
+pub(super) unsafe fn wait_return(epoch: u32) -> Answer {
+    let job = {
+        let mut pending = RETURN_EVENT.lock().map_err(|_| FAILED)?;
+        if pending.as_ref().map(|job| job.epoch) != Some(epoch) { return Err(INVALID); }
+        pending.take().ok_or(INVALID)?
+    };
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let status = (job.set_device)(job.device);
+    if status != 0 { return Err(FAILED); }
+    let result = loop {
+        let status = (job.query)(job.event);
+        if status != HIP_ERROR_NOT_READY || Instant::now() >= deadline { break status; }
+        std::thread::sleep(Duration::from_micros(50));
+    };
+    let destroyed = (job.destroy)(job.event);
+    if result == 0 && destroyed == 0 { Ok(()) } else { Err(FAILED) }
+}
 
 pub(super) struct ImportLog(Option<File>);
 
@@ -356,7 +412,14 @@ impl State {
             }
             C32_BOKEH_COMPARE => alias.compare(args[1]),
             C32_BOKEH_RETURN if args[1] != 0 => {
-                write32(args[1], u32::from(alias.return_to_producer()?));
+                let used = alias.return_to_producer()?;
+                if args[2] != 0 {
+                    if !used || alias.gate.is_none() { return Err(INVALID); }
+                    let mut device = -1;
+                    if (alias.hip.get_device)(&mut device) != 0 || device < 0 { return Err(FAILED); }
+                    ReturnEvent::record(args[2], device)?;
+                }
+                write32(args[1], u32::from(used));
                 Ok(())
             }
             C32_BOKEH_CLOSE => {
