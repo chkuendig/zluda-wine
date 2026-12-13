@@ -31,6 +31,12 @@ pub(super) mod com {
     pub unsafe fn query(object:usize,iid:&Guid)->Answer<Owned> {
         if object==0{return Err(INVALID);}let mut out=0;
         let hr=invoke!(object,0,(*const Guid,*mut usize)->i32,iid,&mut out);
+        if iid == &BOKEH_FLAG {
+            let _ = trace_text(format!(
+                "{} {:x} d3d10_bokeh_flag_qi hr={:#010x} nonnull={}\n",
+                now_us(), GetCurrentThreadId(), hr as u32, u32::from(out != 0),
+            ).as_bytes());
+        }
         if hr<0||out==0{Err(UNSUPPORTED)}else{Ok(Owned(out))}
     }
     pub struct Owned(pub usize);
@@ -340,6 +346,10 @@ unsafe fn bokeh_prepare(r: &mut Resource) -> Answer {
     let interop = com::query(texture.0, if marker { &com::BOKEH_FLAG } else { &com::BOKEH_STAGE })?;
     let status = if marker {
         let (hr, [payload, flag], pci) = guarded(r, || com::prepare_bokeh_flag(interop.0));
+        let _ = trace_text(format!(
+            "{} {:x} d3d10_bokeh_flag_prepare i={} hr={:#010x} payload_fd={payload} flag_fd={flag} pci={pci:#010x}\n",
+            now_us(), GetCurrentThreadId(), r.index, hr as u32,
+        ).as_bytes());
         if hr != 0 && payload < 3 && flag < 3 { return Err(UNSUPPORTED); }
         // Even on a partial export, the Unix side takes responsibility for any
         // returned FDs. Zero PCI prevents importing an incomplete pair.
