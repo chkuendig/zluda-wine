@@ -77,6 +77,14 @@ impl ReturnEvent {
 }
 
 pub(super) unsafe fn wait_return(token: u32) -> Answer {
+    wait_return_inner(token, true)
+}
+
+pub(super) unsafe fn wait_return_bounded(token: u32) -> Answer {
+    wait_return_inner(token, false)
+}
+
+unsafe fn wait_return_inner(token: u32, recover: bool) -> Answer {
     let job = {
         let mut pending = RETURN_EVENTS.lock().map_err(|_| FAILED)?;
         let slot = pending.iter().position(|job| job.token==token).ok_or(INVALID)?;
@@ -93,7 +101,7 @@ pub(super) unsafe fn wait_return(token: u32) -> Answer {
         if status != HIP_ERROR_NOT_READY || Instant::now() >= deadline { break status; }
         std::thread::sleep(Duration::from_micros(50));
     };
-    if result == HIP_ERROR_NOT_READY && async_enabled() {
+    if result == HIP_ERROR_NOT_READY && recover && async_enabled() {
         // Exceptional recovery runs on the return worker only. Never signal
         // Vulkan until HIP has confirmed the shared memory is idle.
         let wait: unsafe extern "C" fn(usize) -> i32 = std::mem::transmute(
@@ -109,7 +117,7 @@ pub(super) unsafe fn wait_return(token: u32) -> Answer {
 pub(super) struct ImportLog(Option<File>);
 
 impl ImportLog {
-    fn open() -> Self {
+    pub(super) fn open() -> Self {
         Self(std::env::var_os("ZLUDA_WINE_BOKEH_IMPORT_LOG").and_then(|mut path| {
             if !std::path::Path::new(&path).is_absolute() { return None; }
             path.push(format!(".{}", std::process::id()));
@@ -279,6 +287,7 @@ pub(super) struct Alias {
     readback: Vec<u8>,
     pub(super) gate: Option<Gate>,
     output: Option<Output>,
+    native_vk: Option<native_vk::Pair>,
 }
 
 struct Output { offset: u32, imported: usize, mapped: u64 }
@@ -294,7 +303,7 @@ impl Alias {
         let (imported, mapped) = hip.import_external(fd.as_raw_fd(), extent, "payload", log)?;
         Ok(Self {
             hip, imported, mapped, offset, pci, bytes, extent, read_write, compared: false, used: false,
-            binding: None, readback, gate: None, output: None,
+            binding: None, readback, gate: None, output: None, native_vk: None,
         })
     }
 
@@ -394,6 +403,7 @@ impl Alias {
             return Err(FAILED);
         }
         self.hip.verify_device(self.pci, None)?;
+        if let Some(pair) = &mut self.native_vk { pair.drain()?; }
         if let Some(output) = &mut self.output {
             native("cuCtxSynchronize", &[])?;
             if output.mapped != 0 {
@@ -419,6 +429,75 @@ impl Alias {
 }
 
 impl State {
+    pub(super) unsafe fn native_vk_pair(&mut self, args: &[u32; 16]) -> Answer {
+        if !native_vk_enabled() || !async_enabled() { return Err(UNSUPPORTED); }
+        self.prepare()?;
+        self.current_context()?;
+        let offset = args[0];
+        if args[1] == NATIVE_VK_PREPARE {
+            if args[2] == 0 || args[2].checked_add(std::mem::size_of::<VkPairRequest>() as u32).is_none() ||
+                args[3] == 0 || args[3].checked_add(4).is_none() { return Err(INVALID); }
+            let request = std::ptr::read_unaligned(ptr::<VkPairRequest>(args[2]));
+            return self.prepare_native_pair(offset, request, args[3]);
+        }
+        let alias = self.context_mut().bokeh.iter_mut().find(|alias| alias.offset == offset)
+            .ok_or(INVALID_HANDLE)?;
+        let pair = alias.native_vk.as_mut().ok_or(INVALID_HANDLE)?;
+        let epoch = args[2];
+        match args[1] {
+            NATIVE_VK_RELEASE => pair.release(epoch),
+            NATIVE_VK_POST => {
+                let polls = alias.gate.as_ref().and_then(|gate| gate.poll_record(epoch));
+                pair.post(epoch, args[3], polls)
+            }
+            NATIVE_VK_ACQUIRE => pair.acquire(epoch),
+            NATIVE_VK_CHECK if !without_oracle() => pair.check(epoch, args[3]),
+            _ => Err(INVALID),
+        }
+    }
+
+    unsafe fn prepare_native_pair(&mut self, offset: u32, request: VkPairRequest, pci_out: u32) -> Answer {
+        let read_write = request.bytes != 1024000;
+        let (bytes, extent) = share_bytes(if read_write { request.bytes } else { 0 })?;
+        let [input, output] = request.images;
+        let right_shape = match (request.bytes, input.width, input.height, input.format) {
+            (1024000, 640, 400, 37 | 44) => true, // RGBA8 / BGRA8
+            (1048576, 256, 256, 109) | (4194304, 512, 512, 109) => true, // RGBA32F
+            _ => false,
+        };
+        if !right_shape || input.image() == 0 || output.image() == 0 ||
+            (input.image() == output.image()) != read_write ||
+            (offset == request.output_offset) != read_write ||
+            (input.format, input.width, input.height) != (output.format, output.width, output.height) ||
+            input.layout == 0 || output.layout == 0
+        { return Err(UNSUPPORTED); }
+        let destination = self.translate(offset, bytes as u32)?;
+        self.translate(request.output_offset, bytes as u32)?;
+        let aliases = &mut self.context_mut().bokeh;
+        if aliases.len() >= 3 || aliases.iter().any(|alias| alias.offset == offset || !read_write && !alias.read_write) {
+            return Err(UNSUPPORTED);
+        }
+        aliases.try_reserve(1).map_err(|_| OOM)?;
+        let log = ImportLog::open();
+        let (pair, [input, output, flag], pci) = log.result("native.prepare",
+            native_vk::Pair::new(&request, extent))?;
+        let mut alias = Alias::import(input, offset, pci, bytes, extent, read_write, &log)?;
+        let result = (|| {
+            alias.gate = Some(Gate::import(&flag, destination, alias.hip, bytes, read_write, &log)?);
+            let (imported, mapped) = alias.hip.import_external(output.as_raw_fd(), extent, "output", &log)?;
+            alias.output = Some(Output { offset: request.output_offset, imported, mapped });
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = alias.close();
+            return Err(error);
+        }
+        alias.native_vk = Some(pair);
+        aliases.push(alias);
+        write32(pci_out, pci);
+        Ok(())
+    }
+
     pub(super) unsafe fn import_bokeh_output(&mut self, args: &[u32; 16]) -> Answer {
         let fd = i32::try_from(args[0]).ok().filter(|fd| *fd >= 3).ok_or(INVALID)?;
         let fd = OwnedFd::from_raw_fd(fd);

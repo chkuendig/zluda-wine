@@ -3,14 +3,16 @@
 extern "C" __global__ void copy_bokeh_after_epoch(
     unsigned int* flag, unsigned int epoch, unsigned long long max_ticks,
     const unsigned int* source, unsigned int* destination, unsigned int* completed,
-    unsigned int words, unsigned int* snapshot) {
+    unsigned int words, unsigned int* snapshot, unsigned long long* stats) {
     __shared__ unsigned int ready;
     const unsigned int thread = threadIdx.x;
 
     if (thread == 0) {
         ready = 0;
         const unsigned long long start = (unsigned long long)wall_clock64();
+        unsigned int polls = 0;
         for (unsigned int i = 0; i < 200000; ++i) {
+            ++polls;
             if (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == epoch) {
                 ready = 1;
                 break;
@@ -18,6 +20,13 @@ extern "C" __global__ void copy_bokeh_after_epoch(
             if ((unsigned long long)wall_clock64() - start >= max_ticks)
                 break;
             __builtin_amdgcn_s_sleep(8);
+        }
+        if (stats) {
+            stats[0] = epoch;
+            stats[1] = polls;
+            stats[2] = start;
+            stats[3] = (unsigned long long)wall_clock64();
+            stats[4] = ready;
         }
     }
 

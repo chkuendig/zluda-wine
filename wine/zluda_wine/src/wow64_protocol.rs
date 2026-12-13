@@ -5,7 +5,7 @@
 include!(concat!(env!("OUT_DIR"), "/wow64_contract.rs"));
 include!(concat!(env!("OUT_DIR"), "/schema.rs"));
 pub const MAGIC: u64 = 0x32454e4957414443;
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 // Protocol rule: append new operations and bump VERSION for schema
 // changes. Retired IDs stay reserved forever. ID 59 (formerly C32_DEVICE_UUID)
 // is reserved and returns UNSUPPORTED without accessing its argument words.
@@ -43,3 +43,45 @@ const _: () = assert!(std::mem::size_of::<Call32>() == 96);
 const _: () = assert!(std::mem::offset_of!(Call32, args) == 32);
 pub fn pointer<T>(value: *const T) -> u32 { value as usize as u32 }
 pub fn ptr<T>(value: u32) -> *mut T { value as usize as *mut T }
+
+pub const NATIVE_VK_PREPARE: u32 = 0;
+pub const NATIVE_VK_RELEASE: u32 = 1;
+pub const NATIVE_VK_POST: u32 = 2;
+pub const NATIVE_VK_ACQUIRE: u32 = 3;
+pub const NATIVE_VK_CHECK: u32 = 4;
+
+// Handles in this request belong to Wine's PE API. The Unix query unwraps
+// only dispatchable objects. VkImage is an unwrapped 64-bit handle on Wine.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkPairRequest {
+    pub client: [u32; 6],
+    pub images: [VkRelayImage; 2],
+    pub bytes: u32,
+    pub output_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VkRelayImage {
+    pub handle: [u32; 2],
+    pub layout: u32,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl VkRelayImage {
+    pub fn image(self) -> u64 {
+        u64::from(self.handle[0]) | (u64::from(self.handle[1]) << 32)
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<VkPairRequest>() == 80);
+const _: () = assert!(std::mem::size_of::<VkRelayImage>() == 24);
+
+pub fn native_vk_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZLUDA_WINE_D3D10_NATIVE_VK")
+        .is_some_and(|value| value == "1"))
+}

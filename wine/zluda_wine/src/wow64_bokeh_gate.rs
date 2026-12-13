@@ -147,6 +147,51 @@ enum Epoch {
     Compared(u32),
 }
 
+pub(super) const RING: usize = 8;
+const STATS_WORDS: usize = 5;
+
+struct PollStats {
+    host: usize,
+    device: u64,
+    free: unsafe extern "C" fn(usize) -> i32,
+}
+
+impl PollStats {
+    unsafe fn allocate(log: &ImportLog) -> Result<Self, i32> {
+        let allocate: unsafe extern "C" fn(*mut usize, usize, u32) -> i32 =
+            hip_symbol!(log, "hipHostMalloc");
+        let pointer: unsafe extern "C" fn(*mut u64, usize, u32) -> i32 =
+            hip_symbol!(log, "hipHostGetDevicePointer");
+        let free: unsafe extern "C" fn(usize) -> i32 = hip_symbol!(log, "hipHostFree");
+        let mut host = 0;
+        let bytes = RING * STATS_WORDS * std::mem::size_of::<u64>();
+        check(allocate(&mut host, bytes, 2))?; // hipHostMallocMapped
+        if host == 0 { return Err(HOST_FAILURE); }
+        std::ptr::write_bytes(host as *mut u8, 0, bytes);
+        let mut device = 0;
+        if pointer(&mut device, host, 0) != 0 || device == 0 {
+            free(host);
+            return Err(HOST_FAILURE);
+        }
+        Ok(Self { host, device, free })
+    }
+
+    fn offset(epoch: u32) -> usize {
+        (epoch as usize % RING) * STATS_WORDS * std::mem::size_of::<u64>()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PollRecord { pub(super) address: usize, pub(super) epoch: u32 }
+
+impl PollRecord {
+    // The worker observes HIP's system-release event before reading this slot.
+    // The next Vulkan marker for the same slot cannot precede that observation.
+    pub(super) unsafe fn read(self) -> [u64; STATS_WORDS] {
+        std::ptr::read_volatile(self.address as *const [u64; STATS_WORDS])
+    }
+}
+
 pub(super) struct Gate {
     api: Api,
     handle: usize,
@@ -162,6 +207,7 @@ pub(super) struct Gate {
     max_ticks: u64,
     last_epoch: u32,
     epoch: Epoch,
+    polls: Option<PollStats>,
 }
 
 impl Gate {
@@ -171,7 +217,7 @@ impl Gate {
         let mut this = Self {
             api: log.result("flag.resolve", Api::resolve(log))?, handle: 0, flag: 0, hip, completion: 0,
             module: 0, kernel: 0, publish_kernel: 0, destination, bytes, snapshot: 0,
-            max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle,
+            max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle, polls: None,
         };
         let result = log.result("flag.init", this.init(fd, log)).and_then(|()| {
             if read_write && !super::bokeh::without_oracle() {
@@ -229,6 +275,11 @@ impl Gate {
         }
         log.result("flag.cuMemAlloc_v2", native("cuMemAlloc_v2", &[mutable(&mut self.completion), 4]))?;
         log.result("flag.cuMemsetD8_v2", native("cuMemsetD8_v2", &[self.completion, 0, 4]))?;
+        if native_vk_enabled() && std::env::var_os("ZLUDA_WINE_D3D10_DEVICE_POLLS")
+            .is_some_and(|value| value == "1")
+        {
+            self.polls = Some(PollStats::allocate(log)?);
+        }
         Ok(())
     }
 
@@ -254,8 +305,9 @@ impl Gate {
         let args = [
             self.flag + FLAG_OFFSET, u64::from(epoch), self.max_ticks, source, self.destination,
             self.completion, (self.bytes / 4) as u64, self.snapshot,
+            self.polls.as_ref().map_or(0, |polls| polls.device + PollStats::offset(epoch) as u64),
         ];
-        let mut pointers: [*mut c_void; 8] = args.each_ref()
+        let mut pointers: [*mut c_void; 9] = args.each_ref()
             .map(|arg| std::ptr::from_ref(arg).cast_mut().cast());
         self.epoch = Epoch::Queued(epoch);
         check((self.api.launch)(self.kernel, 1, 1, 1, 256, 1, 1, 0, stream,
@@ -312,6 +364,12 @@ impl Gate {
         Ok(())
     }
 
+    pub(super) fn poll_record(&self, epoch: u32) -> Option<PollRecord> {
+        self.polls.as_ref().map(|polls| PollRecord {
+            address: polls.host + PollStats::offset(epoch), epoch,
+        })
+    }
+
     pub(super) unsafe fn close(&mut self) -> Answer {
         if self.active() { return Err(HOST_FAILURE); }
         if self.module != 0 {
@@ -325,6 +383,10 @@ impl Gate {
         if self.snapshot != 0 {
             native("cuMemFree_v2", &[self.snapshot])?;
             self.snapshot = 0;
+        }
+        if let Some(polls) = &self.polls {
+            check((polls.free)(polls.host))?;
+            self.polls = None;
         }
         if self.flag != 0 {
             check((self.hip.free)(self.flag))?;

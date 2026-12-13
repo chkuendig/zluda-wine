@@ -11,6 +11,7 @@ use std::{ffi::{c_char, c_void, CStr, CString}, sync::{Mutex, OnceLock}};
 #[path = "wow64_bokeh.rs"] mod bokeh;
 #[path = "wow64_bokeh_gate.rs"]
 mod bokeh_gate;
+#[path = "wow64_native_vk.rs"] mod native_vk;
 #[cfg(test)] #[path = "../tests/pci_parity.rs"] mod pci_tests;
 const POOL_BYTES: u32 = 512 * 1024 * 1024;
 const MAX_HANDLES: usize = 2048;
@@ -225,6 +226,9 @@ impl State {
         if status == 0 { Ok(()) } else { Err(status) }
     }
     unsafe fn dispatch(&mut self, op: u32, a: &[u32; 16]) -> Answer {
+        if op == C32_NATIVE_VK_PAIR {
+            return self.native_vk_pair(a);
+        }
         if op == C32_BOKEH_IMPORT_OUTPUT {
             return self.import_bokeh_output(a);
         }

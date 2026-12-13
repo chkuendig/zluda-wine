@@ -10,7 +10,7 @@ pub fn generate(here:&Path,out:&Path,root:&Path)->String {
     let operations=fs::read_to_string(here.join("api/wow64-opcodes.tsv")).unwrap();
     let required=fs::read_to_string(here.join("api/wow64-required.txt")).unwrap();
     let ops:Vec<_>=operations.lines().filter(|s|!s.starts_with('#')).map(|s|{let (n,k)=s.split_once('\t').unwrap();let n:u32=n.parse().unwrap();let k=format_ident!("{k}");quote!(pub const #k:u32=#n;)}).collect();
-    assert_eq!(ops.len(),75); // 74 active operations and reserved ID 59.
+    assert_eq!(ops.len(),76); // 75 active operations and reserved ID 59.
     let symbols:Vec<_>=required.lines().filter(|s|!s.starts_with('#')).map(|n|syn::LitByteStr::new(format!("{n}\0").as_bytes(),format_ident!("_symbol").span())).collect();
     assert_eq!(symbols.len(),61);
     fs::write(out.join("wow64_contract.rs"),quote!(#(#ops)* pub const REQUIRED:&[&[u8]]=&[#(#symbols),*];).to_string()).unwrap();

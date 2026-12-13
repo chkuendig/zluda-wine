@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! JC2's Rust-owned staging and submissions on stock DXVK's graphics queue.
+use super::{bokeh::{wait_return_bounded, ImportLog}, bokeh_gate::{PollRecord, RING}, *};
+use ash::{vk::{self, Handle}, Device, Instance};
+use std::{
+    os::fd::{FromRawFd, OwnedFd},
+    sync::{atomic::{AtomicBool, AtomicU32, Ordering}, mpsc, Arc},
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+const FAILED: i32 = 999;
+const FLAG_BYTES: u64 = 65536;
+const FLAG_OFFSET: u64 = 4096;
+const ORACLE_NS: u64 = 50_000_000;
+const CLOSE_NS: u64 = 1_000_000_000;
+const OPAQUE_FD: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
+const EXTERNAL: u32 = vk::QUEUE_FAMILY_EXTERNAL;
+
+#[repr(C)]
+struct PhdrName {
+    base: usize,
+    name: *const c_char,
+}
+
+extern "C" {
+    fn dl_iterate_phdr(callback: unsafe extern "C" fn(*const PhdrName, usize, *mut c_void) -> i32,
+        data: *mut c_void) -> i32;
+    fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+unsafe extern "C" fn locate_win32u(info: *const PhdrName, size: usize, out: *mut c_void) -> i32 {
+    if size < std::mem::size_of::<PhdrName>() || (*info).name.is_null() {
+        return 0;
+    }
+    let name = CStr::from_ptr((*info).name);
+    if name.to_bytes().starts_with(b"/") && name.to_bytes().ends_with(b"/x86_64-unix/win32u.so") {
+        *out.cast::<Option<CString>>() = Some(name.to_owned());
+        return 1;
+    }
+    0
+}
+
+type WineQuery = unsafe extern "C" fn(u32, *const u32, *mut u64) -> i32;
+
+unsafe fn wine_query(client: &[u32; 6]) -> Result<[u64; 5], i32> {
+    static QUERY: OnceLock<Option<WineQuery>> = OnceLock::new();
+    let query = QUERY.get_or_init(|| {
+        let mut path: Option<CString> = None;
+        dl_iterate_phdr(locate_win32u, std::ptr::from_mut(&mut path).cast());
+        // Keep a reference to the already loaded Wine module for this process.
+        let module = dlopen(path?.as_ptr(), 2 | 4); // RTLD_NOW | RTLD_NOLOAD
+        if module.is_null() { return None; }
+        let symbol = dlsym(module, c"__wine_q24_query_native_vulkan".as_ptr());
+        if symbol.is_null() { return None; }
+        Some(std::mem::transmute::<*mut c_void, WineQuery>(symbol))
+    }).ok_or(UNSUPPORTED)?;
+    let mut native = [0; 5];
+    if query(1, client.as_ptr(), native.as_mut_ptr()) == 0 || native.contains(&0) {
+        return Err(UNSUPPORTED);
+    }
+    Ok(native)
+}
+
+fn vk_result<T>(result: Result<T, vk::Result>) -> Result<T, i32> {
+    result.map_err(|_| FAILED)
+}
+
+struct NativeDevice {
+    device: Device,
+    instance: Instance,
+    physical: vk::PhysicalDevice,
+    queue: vk::Queue,
+    family: u32,
+    pci: u32,
+}
+
+impl NativeDevice {
+    unsafe fn load(client: &[u32; 6], log: &ImportLog) -> Result<Self, i32> {
+        let native = log.result("native.wine_query", wine_query(client))?;
+        let static_fn = ash::StaticFn {
+            get_instance_proc_addr: std::mem::transmute::<u64, vk::PFN_vkGetInstanceProcAddr>(native[4]),
+        };
+        let instance = Instance::load(&static_fn, vk::Instance::from_raw(native[0]));
+        let physical = vk::PhysicalDevice::from_raw(native[1]);
+        let device_handle = vk::Device::from_raw(native[2]);
+        let mut bus = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut bus);
+        instance.get_physical_device_properties2(physical, &mut properties);
+        if bus.pci_domain > 0xffff || bus.pci_bus > 255 || bus.pci_device > 31 || bus.pci_function > 7 {
+            return Err(UNSUPPORTED);
+        }
+        let pci = (bus.pci_domain << 16) | (bus.pci_bus << 8) | (bus.pci_device << 3) | bus.pci_function;
+        if pci == 0 { return Err(UNSUPPORTED); }
+        for entry in [c"vkGetMemoryFdKHR", c"vkSignalSemaphore", c"vkWaitSemaphores"] {
+            if (instance.fp_v1_0().get_device_proc_addr)(device_handle, entry.as_ptr()).is_none() {
+                return Err(UNSUPPORTED);
+            }
+        }
+        let device = Device::load(instance.fp_v1_0(), device_handle);
+        let queue = vk::Queue::from_raw(native[3]);
+        log.record("native.device", 0, format_args!("pci={pci:08x} family={} index={} opaque_fd=1",
+            client[4], client[5]));
+        Ok(Self { device, instance, physical, queue, family: client[4], pci })
+    }
+
+    unsafe fn shared(&self, bytes: u64, zero_flag: bool, buffer: &mut Buffer, log: &ImportLog)
+        -> Result<OwnedFd, i32>
+    {
+        let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        let mut external_properties = vk::ExternalBufferProperties::default();
+        let external_info = vk::PhysicalDeviceExternalBufferInfo::default().usage(usage).handle_type(OPAQUE_FD);
+        self.instance.get_physical_device_external_buffer_properties(
+            self.physical, &external_info, &mut external_properties);
+        let properties = external_properties.external_memory_properties;
+        if !properties.compatible_handle_types.contains(OPAQUE_FD) ||
+            !properties.external_memory_features.contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        {
+            return Err(UNSUPPORTED);
+        }
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(OPAQUE_FD);
+        let info = vk::BufferCreateInfo::default().size(bytes).usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE).push_next(&mut external);
+        buffer.buffer = vk_result(self.device.create_buffer(&info, None))?;
+        let required = self.device.get_buffer_memory_requirements(buffer.buffer);
+        if required.size != bytes { return Err(UNSUPPORTED); }
+        let memory = self.instance.get_physical_device_memory_properties(self.physical);
+        let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE |
+            vk::MemoryPropertyFlags::HOST_COHERENT;
+        let index = (0..memory.memory_type_count).find(|&i| {
+            required.memory_type_bits & (1 << i) != 0 &&
+                memory.memory_types[i as usize].property_flags.contains(want)
+        }).ok_or(UNSUPPORTED)?;
+        let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(OPAQUE_FD);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer.buffer);
+        let allocation = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(index)
+            .push_next(&mut export).push_next(&mut dedicated);
+        buffer.memory = vk_result(self.device.allocate_memory(&allocation, None))?;
+        vk_result(self.device.bind_buffer_memory(buffer.buffer, buffer.memory, 0))?;
+        if zero_flag {
+            let host = vk_result(self.device.map_memory(buffer.memory, FLAG_OFFSET, 4, vk::MemoryMapFlags::empty()))?;
+            std::ptr::write_volatile(host.cast::<u32>(), 0);
+            self.device.unmap_memory(buffer.memory);
+        }
+        let fd_api = ash::khr::external_memory_fd::Device::new(&self.instance, &self.device);
+        let fd = vk_result(fd_api.get_memory_fd(&vk::MemoryGetFdInfoKHR::default()
+            .memory(buffer.memory).handle_type(OPAQUE_FD)))?;
+        if fd < 0 { return Err(FAILED); }
+        log.record("native.export", 0, format_args!("bytes={bytes} memory_type={index} bits={:x}",
+            required.memory_type_bits));
+        Ok(OwnedFd::from_raw_fd(fd))
+    }
+}
+
+#[derive(Default)]
+struct Buffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+}
+
+impl Buffer {
+    unsafe fn destroy(&self, device: &Device) {
+        device.destroy_buffer(self.buffer, None);
+        device.free_memory(self.memory, None);
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    commands: [vk::CommandBuffer; 3],
+    release: vk::Fence,
+    delivery: vk::Fence,
+    epoch: u32,
+    released: bool,
+    delivered: bool,
+}
+
+struct ReturnJob {
+    epoch: u32,
+    token: u32,
+    polls: Option<PollRecord>,
+}
+
+#[derive(Default)]
+struct WorkerState {
+    failed: AtomicBool,
+    completed: AtomicU32,
+}
+
+struct Worker {
+    send: Option<mpsc::SyncSender<ReturnJob>>,
+    thread: Option<JoinHandle<()>>,
+    state: Arc<WorkerState>,
+}
+
+impl Worker {
+    fn start(device: &Device, returned: vk::Semaphore) -> Result<Self, i32> {
+        let (send, receive) = mpsc::sync_channel::<ReturnJob>(RING);
+        let state = Arc::new(WorkerState::default());
+        let shared = Arc::clone(&state);
+        let device = device.clone();
+        let thread = thread::Builder::new().name("zluda-vk-return".into()).spawn(move || {
+            let log = ImportLog::open();
+            for job in receive {
+                let hip = unsafe { wait_return_bounded(job.token) };
+                if hip.is_ok() && !shared.failed.load(Ordering::Acquire) {
+                    if let Some(polls) = job.polls {
+                        let [epoch, count, begin, ready, matched] = unsafe { polls.read() };
+                        log.record("native.poll", i32::from(epoch != u64::from(polls.epoch)), format_args!(
+                            "epoch={epoch} token={} polls={count} begin_ticks={begin} ready_ticks={ready} matched={matched}",
+                            job.token));
+                    }
+                    shared.completed.store(job.epoch, Ordering::Release);
+                    let signal = vk::SemaphoreSignalInfo::default().semaphore(returned).value(u64::from(job.epoch));
+                    if unsafe { device.signal_semaphore(&signal) }.is_ok() {
+                        continue;
+                    }
+                }
+                if !shared.failed.swap(true, Ordering::AcqRel) {
+                    // Unblock every potentially queued acquire, including one
+                    // that passed its poison check just before this failure.
+                    let terminal = u64::from(job.epoch) + RING as u64;
+                    let signal = vk::SemaphoreSignalInfo::default().semaphore(returned).value(terminal);
+                    let drain = unsafe { device.signal_semaphore(&signal) };
+                    log.record("native.return_failed", FAILED, format_args!(
+                        "epoch={} token={} hip={hip:?} drain={}", job.epoch, job.token,
+                        drain.err().map_or(0, vk::Result::as_raw)));
+                }
+                // Keep draining bounded HIP events already queued by the PE.
+            }
+        }).map_err(|_| FAILED)?;
+        Ok(Self { send: Some(send), thread: Some(thread), state })
+    }
+
+    fn post(&self, job: ReturnJob) -> Result<(), i32> {
+        self.send.as_ref().ok_or(FAILED)?.try_send(job).map_err(|_| FAILED)
+    }
+
+    fn close(&mut self) -> Result<(), i32> {
+        self.send.take();
+        if let Some(thread) = self.thread.take() {
+            thread.join().map_err(|_| FAILED)?;
+        }
+        if self.state.failed.load(Ordering::Acquire) { return Err(FAILED); }
+        Ok(())
+    }
+}
+
+pub(super) struct Pair {
+    vk: NativeDevice,
+    input: Buffer,
+    output: Buffer,
+    flag: Buffer,
+    ready: vk::Semaphore,
+    returned: vk::Semaphore,
+    commands: vk::CommandPool,
+    slots: [Slot; RING],
+    images: [VkRelayImage; 2],
+    worker: Option<Worker>,
+    epoch: u32,
+    posted: u32,
+    acquired: u32,
+    safe_to_destroy: bool,
+    log: ImportLog,
+}
+
+impl Pair {
+    pub(super) unsafe fn new(request: &VkPairRequest, extent: u64)
+        -> Result<(Self, [OwnedFd; 3], u32), i32>
+    {
+        let log = ImportLog::open();
+        let vk = NativeDevice::load(&request.client, &log)?;
+        let pci = vk.pci;
+        let mut pair = Self { vk, input: Buffer::default(), output: Buffer::default(),
+            flag: Buffer::default(), ready: vk::Semaphore::null(), returned: vk::Semaphore::null(),
+            commands: vk::CommandPool::null(), slots: Default::default(), images: request.images,
+            worker: None, epoch: 0, posted: 0, acquired: 0, safe_to_destroy: true, log };
+        let input = pair.vk.shared(extent, false, &mut pair.input, &pair.log)?;
+        let output = pair.vk.shared(extent, false, &mut pair.output, &pair.log)?;
+        let flag = pair.vk.shared(FLAG_BYTES, true, &mut pair.flag, &pair.log)?;
+        let timeline = |this: &Self| {
+            let mut timeline = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            vk_result(this.vk.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline), None))
+        };
+        pair.ready = timeline(&pair)?;
+        pair.returned = timeline(&pair)?;
+        let device = &pair.vk.device;
+        pair.commands = vk_result(device.create_command_pool(&vk::CommandPoolCreateInfo::default()
+            .queue_family_index(pair.vk.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None))?;
+        let commands = vk_result(device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+            .command_pool(pair.commands).command_buffer_count((RING * 3) as u32)))?;
+        for (slot, commands) in pair.slots.iter_mut().zip(commands.chunks_exact(3)) {
+            slot.commands.copy_from_slice(commands);
+            slot.release = vk_result(device.create_fence(&vk::FenceCreateInfo::default(), None))?;
+            slot.delivery = vk_result(device.create_fence(&vk::FenceCreateInfo::default(), None))?;
+        }
+        pair.worker = Some(Worker::start(device, pair.returned)?);
+        Ok((pair, [input, output, flag], pci))
+    }
+
+    fn healthy(&self) -> Answer {
+        if self.worker.as_ref().ok_or(FAILED)?.state.failed.load(Ordering::Acquire) { return Err(FAILED); }
+        Ok(())
+    }
+
+    unsafe fn begin(&self, command: vk::CommandBuffer) -> Answer {
+        let device = &self.vk.device;
+        vk_result(device.reset_command_buffer(command, vk::CommandBufferResetFlags::empty()))?;
+        vk_result(device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)))
+    }
+
+    fn slot(epoch: u32) -> usize { epoch as usize % RING }
+
+    unsafe fn image_copy(&self, command: vk::CommandBuffer, image: VkRelayImage, buffer: vk::Buffer, input: bool) {
+        let device = &self.vk.device;
+        let image_handle = vk::Image::from_raw(image.image());
+        let layout = vk::ImageLayout::from_raw(image.layout as i32);
+        let (transfer_layout, access) = if input {
+            (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_READ)
+        } else {
+            (vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE)
+        };
+        let subresources = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1).layer_count(1);
+        let barrier = vk::ImageMemoryBarrier::default().image(image_handle).subresource_range(subresources)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        let any_access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+        device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[],
+            &[barrier.old_layout(layout).new_layout(transfer_layout).src_access_mask(any_access).dst_access_mask(access)]);
+        let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D { width: image.width, height: image.height, depth: 1 });
+        if input {
+            device.cmd_copy_image_to_buffer(command, image_handle, transfer_layout, buffer, &[region]);
+        } else {
+            device.cmd_copy_buffer_to_image(command, buffer, image_handle, transfer_layout, &[region]);
+        }
+        device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[],
+            &[barrier.old_layout(transfer_layout).new_layout(layout).src_access_mask(access).dst_access_mask(any_access)]);
+    }
+
+    fn ownership(&self, buffer: &Buffer, release: bool) -> vk::BufferMemoryBarrier<'static> {
+        let transfer = vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
+        let (src, dst, src_access, dst_access) = if release {
+            (self.vk.family, EXTERNAL, transfer, vk::AccessFlags::empty())
+        } else {
+            (EXTERNAL, self.vk.family, vk::AccessFlags::empty(), transfer)
+        };
+        vk::BufferMemoryBarrier::default().buffer(buffer.buffer).size(vk::WHOLE_SIZE)
+            .src_queue_family_index(src).dst_queue_family_index(dst)
+            .src_access_mask(src_access).dst_access_mask(dst_access)
+    }
+
+    // The PE caller holds the public DXVK submission-queue lock for this call.
+    pub(super) unsafe fn release(&mut self, epoch: u32) -> Answer {
+        self.healthy()?;
+        if self.epoch.checked_add(1) != Some(epoch) || self.acquired != self.epoch {
+            return Err(INVALID);
+        }
+        let device = &self.vk.device;
+        let i = Self::slot(epoch);
+        let slot = &self.slots[i];
+        if slot.epoch != 0 {
+            if !slot.delivered || !vk_result(device.get_fence_status(slot.release))? ||
+                !vk_result(device.get_fence_status(slot.delivery))?
+            {
+                self.log.record("native.ring_busy", FAILED, format_args!("epoch={epoch} slot_epoch={}", slot.epoch));
+                return Err(FAILED);
+            }
+        }
+        vk_result(device.reset_fences(&[slot.release, slot.delivery]))?;
+        let [copy, mark, _] = slot.commands;
+        self.begin(copy)?;
+        self.image_copy(copy, self.images[0], self.input.buffer, true);
+        if epoch == 1 { self.image_copy(copy, self.images[1], self.output.buffer, true); }
+        device.cmd_pipeline_barrier(copy, vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[],
+            &[self.ownership(&self.input, true), self.ownership(&self.output, true)], &[]);
+        vk_result(device.end_command_buffer(copy))?;
+        self.begin(mark)?;
+        device.cmd_fill_buffer(mark, self.flag.buffer, FLAG_OFFSET, 4, epoch);
+        device.cmd_pipeline_barrier(mark, vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[],
+            &[self.ownership(&self.flag, true)], &[]);
+        vk_result(device.end_command_buffer(mark))?;
+        let value = [u64::from(epoch)];
+        let semaphores = [self.ready];
+        let copies = [copy];
+        let markers = [mark];
+        let stages = [vk::PipelineStageFlags::TRANSFER];
+        let mut signal = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&value);
+        let mut wait = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&value);
+        let submits = [
+            vk::SubmitInfo::default().command_buffers(&copies).signal_semaphores(&semaphores).push_next(&mut signal),
+            vk::SubmitInfo::default().command_buffers(&markers).wait_semaphores(&semaphores)
+                .wait_dst_stage_mask(&stages).push_next(&mut wait),
+        ];
+        self.safe_to_destroy = false;
+        vk_result(device.queue_submit(self.vk.queue, &submits, slot.release))?;
+        self.slots[i].epoch = epoch;
+        self.slots[i].released = true;
+        self.slots[i].delivered = false;
+        self.epoch = epoch;
+        Ok(())
+    }
+
+    pub(super) fn post(&mut self, epoch: u32, token: u32, polls: Option<PollRecord>) -> Answer {
+        self.healthy()?;
+        if self.epoch != epoch || self.posted.checked_add(1) != Some(epoch) || token == 0 {
+            return Err(INVALID);
+        }
+        self.worker.as_ref().ok_or(FAILED)?.post(ReturnJob { epoch, token, polls })?;
+        self.posted = epoch;
+        Ok(())
+    }
+
+    pub(super) unsafe fn check(&self, epoch: u32, token: u32) -> Answer {
+        self.healthy()?;
+        if self.posted != epoch { return Err(INVALID); }
+        let semaphores = [self.returned];
+        let values = [u64::from(epoch)];
+        let start = Instant::now();
+        let wait = self.vk.device.wait_semaphores(&vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores).values(&values), ORACLE_NS);
+        let status = wait.as_ref().err().map_or(0, |error| error.as_raw());
+        self.log.record("native.return_wait", status, format_args!(
+            "epoch={epoch} token={token} waited_us={}", start.elapsed().as_micros()));
+        vk_result(wait)?;
+        self.healthy()?;
+        if self.worker.as_ref().ok_or(FAILED)?.state.completed.load(Ordering::Acquire) < epoch {
+            return Err(FAILED);
+        }
+        Ok(())
+    }
+
+    // This submit stays ahead of every subsequent DXVK consumer. In the
+    // normal path the queue waits on the epoch; the PE thread never does.
+    pub(super) unsafe fn acquire(&mut self, epoch: u32) -> Answer {
+        self.healthy()?;
+        if self.posted != epoch || self.acquired.checked_add(1) != Some(epoch) { return Err(INVALID); }
+        let i = Self::slot(epoch);
+        let slot = &self.slots[i];
+        if slot.epoch != epoch { return Err(INVALID); }
+        let command = slot.commands[2];
+        self.begin(command)?;
+        let device = &self.vk.device;
+        device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[],
+            &[self.ownership(&self.input, false), self.ownership(&self.output, false),
+              self.ownership(&self.flag, false)], &[]);
+        self.image_copy(command, self.images[1], self.output.buffer, false);
+        vk_result(device.end_command_buffer(command))?;
+        let semaphores = [self.returned];
+        let values = [u64::from(epoch)];
+        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+        let commands = [command];
+        let mut wait = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+        let submit = vk::SubmitInfo::default().wait_semaphores(&semaphores).wait_dst_stage_mask(&stages)
+            .command_buffers(&commands).push_next(&mut wait);
+        vk_result(device.queue_submit(self.vk.queue, &[submit], slot.delivery))?;
+        self.slots[i].delivered = true;
+        self.acquired = epoch;
+        Ok(())
+    }
+
+    pub(super) unsafe fn drain(&mut self) -> Answer {
+        if self.epoch != self.acquired { return Err(FAILED); }
+        if let Some(worker) = &mut self.worker { worker.close()?; }
+        let device = &self.vk.device;
+        let fences: Vec<_> = self.slots.iter().filter(|slot| slot.released)
+            .flat_map(|slot| [slot.release, slot.delivery]).collect();
+        if !fences.is_empty() {
+            vk_result(device.wait_for_fences(&fences, true, CLOSE_NS))?;
+        }
+        self.safe_to_destroy = true;
+        Ok(())
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        if !self.safe_to_destroy { return; }
+        if let Some(worker) = &mut self.worker {
+            if worker.close().is_err() { return; }
+        }
+        unsafe {
+            let device = &self.vk.device;
+            for slot in &self.slots {
+                device.destroy_fence(slot.delivery, None);
+                device.destroy_fence(slot.release, None);
+            }
+            device.destroy_command_pool(self.commands, None);
+            device.destroy_semaphore(self.returned, None);
+            device.destroy_semaphore(self.ready, None);
+            self.flag.destroy(device);
+            self.output.destroy(device);
+            self.input.destroy(device);
+        }
+    }
+}

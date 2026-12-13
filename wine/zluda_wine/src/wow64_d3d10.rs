@@ -22,6 +22,8 @@ pub(super) mod com {
     pub const BOKEH_RETURN:Guid=Guid{a:0x05886f24,b:0x5a9e,c:0x40c5,d:[0xb7,0x72,0x3e,0xf1,0xbe,0xb1,0xf4,0xe2]};
     pub const BOKEH_PAIR:Guid=Guid{a:0x1452c1f3,b:0x16d1,c:0x491b,d:[0x9f,0xbf,0x1c,0x02,0x51,0x38,0x88,0xc7]};
     pub const BOKEH_STAGE:Guid=Guid{a:0x222562e1,b:0x842e,c:0x48ed,d:[0xa6,0x2c,0x70,0xd6,0x55,0x2b,0x59,0x4d]};
+    pub const VK_SURFACE: Guid = Guid { a:0x5546cf8c,b:0x77e7,c:0x4341,d:[0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d] };
+    pub const VK_DEVICE1: Guid = Guid { a:0xe2ef5fa5,b:0xdc21,c:0x4af7,d:[0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x24] };
     pub const MULTITHREAD:Guid=Guid{a:0x9b7e4e00,b:0x342c,c:0x4106,d:[0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0]};
     #[derive(Default)] #[repr(C)] pub struct Texture {pub width:u32,pub height:u32,pub mips:u32,pub arrays:u32,pub format:u32,pub samples:u32,pub quality:u32,pub usage:u32,pub bind:u32,pub cpu:u32,pub misc:u32}
     #[derive(Default)] #[repr(C)] pub struct Buffer {pub bytes:u32,pub usage:u32,pub bind:u32,pub cpu:u32,pub misc:u32,pub stride:u32}
@@ -69,6 +71,47 @@ pub(super) mod com {
     pub unsafe fn end(context:usize,query:usize){invoke!(context,28,(usize)->(),query)}
     pub unsafe fn flush(context:usize){invoke!(context,111,()->(),)}
     pub unsafe fn data(context:usize,query:usize)->i32{invoke!(context,29,(usize,*mut c_void,u32,u32)->i32,query,std::ptr::null_mut(),0,1)}
+    pub unsafe fn vk_device(surface: usize) -> Answer<Owned> {
+        let mut device = 0;
+        let hr = invoke!(surface,3,(*mut usize)->i32,&mut device);
+        if hr != 0 || device == 0 { return Err(UNSUPPORTED); }
+        let device = Owned(device);
+        query(device.0, &VK_DEVICE1)
+    }
+
+    pub unsafe fn vk_handles(device: usize) -> Answer<[u32; 6]> {
+        let (mut instance, mut physical, mut logical, mut queue) = (0u32, 0u32, 0u32, 0u32);
+        let (mut index, mut family) = (u32::MAX, u32::MAX);
+        invoke!(device,3,(*mut u32,*mut u32,*mut u32)->(),&mut instance,&mut physical,&mut logical);
+        invoke!(device,9,(*mut u32,*mut u32,*mut u32)->(),&mut queue,&mut index,&mut family);
+        let handles = [instance, physical, logical, queue, family, index];
+        if handles[..4].contains(&0) || family == u32::MAX || index == u32::MAX { return Err(UNSUPPORTED); }
+        Ok(handles)
+    }
+
+    pub unsafe fn vk_image(surface: usize, layout: Layout) -> Answer<VkRelayImage> {
+        // VkImageCreateInfo on PE32 has seventeen 32-bit words, including
+        // the two nullable pointers. VkImage itself is a 64-bit handle.
+        let mut info = [0u32; 17];
+        info[0] = 14; // VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO
+        let (mut handle, mut vk_layout) = (0u64, 0u32);
+        let hr = invoke!(surface,4,(*mut u64,*mut u32,*mut u32)->i32,&mut handle,&mut vk_layout,info.as_mut_ptr());
+        if hr != 0 || handle == 0 || vk_layout == 0 || info[3] != 1 || // VK_IMAGE_TYPE_2D
+            (info[5], info[6], info[7]) != (layout.width, layout.height, 1) ||
+            info[8..=10] != [1, 1, 1] || info[12] & 3 != 3 || info[13] != 0
+        { return Err(UNSUPPORTED); }
+        Ok(VkRelayImage { handle:[handle as u32,(handle >> 32) as u32],
+            layout:vk_layout,format:info[4],width:layout.width,height:layout.height })
+    }
+
+    pub unsafe fn vk_submit(device: usize, submit: impl FnOnce() -> Answer) -> Answer {
+        invoke!(device,6,()->(),); // Flush and synchronize DXVK's command thread.
+        invoke!(device,7,()->(),);
+        let result = submit();
+        invoke!(device,8,()->(),);
+        result
+    }
+
     pub unsafe fn prepare_bokeh(object: usize, layout: Layout) -> Answer<(i32, u32)> {
         let mut fd = -1;
         let mut pci = 0;
@@ -125,8 +168,11 @@ struct BokehStage {
     return_interop: Option<com::Owned>,
     output_epoch: u32,
     shared_output: Option<SharedOutput>,
+    native: Option<NativeVkStage>,
+    return_token: u32,
 }
-struct SharedOutput { texture: com::Owned, source: com::Owned, index: u32, offset: u32 }
+struct SharedOutput { texture: Option<com::Owned>, source: com::Owned, index: u32, offset: u32 }
+struct NativeVkStage { device: com::Owned, _surfaces: [com::Owned; 2] }
 struct Resource {identity:com::Owned,source:com::Owned,staging:com::Owned,context:com::Owned,
     multithread:com::Owned,ready:com::Owned,ctx:u32,layout:Layout,allocation:u32,device:u32,index:u32,
     host:Vec<u8>,flags:u32,mapped:bool,poisoned:bool,
@@ -396,6 +442,9 @@ unsafe fn bokeh_prepare(r: &mut Resource) -> Answer {
         "{} {:x} d3d10_bokeh_desc i={} format={} usage={} bind={} cpu={} misc={}\n",
         now_us(), GetCurrentThreadId(), r.index, desc.format, desc.usage, desc.bind, desc.cpu, desc.misc,
     ).as_bytes());
+    if native_vk_enabled() && bokeh_async_enabled() {
+        return prepare_native_vk(r, read_write);
+    }
     let device = com::device(r.source.0)?;
     let texture = com::staging(device.0, r.source.0, true)?;
     let marker = bokeh_flag_enabled();
@@ -431,14 +480,14 @@ unsafe fn bokeh_prepare(r: &mut Resource) -> Answer {
     if status == 0 {
         let shared_output = if marker && bokeh_async_enabled() { Some(prepare_bokeh_output(r)?) } else { None };
         r.bokeh = Some(BokehStage { texture, interop, marker, epoch: 0, checked_epoch: 0,
-            return_interop, output_epoch: 0, shared_output });
+            return_interop, output_epoch: 0, shared_output, native: None, return_token: 0 });
     } else if marker {
         return Err(status);
     }
     Ok(())
 }
 
-unsafe fn prepare_bokeh_output(input: &Resource) -> Answer<SharedOutput> {
+fn matched_bokeh_output(input: &Resource) -> Answer<*const Resource> {
     let output = if shared_read_write(input) {
         std::ptr::from_ref(input)
     } else {
@@ -450,8 +499,38 @@ unsafe fn prepare_bokeh_output(input: &Resource) -> Answer<SharedOutput> {
         if matching.next().is_some() { return Err(UNSUPPORTED); }
         &**output as *const Resource
     };
+    Ok(output)
+}
+
+unsafe fn prepare_native_vk(input: &mut Resource, read_write: bool) -> Answer {
+    let output = matched_bokeh_output(input)?;
+    let source = com::query((*output).source.0, &com::TEXTURE)?;
+    let surfaces = [com::query(input.source.0, &com::VK_SURFACE)?, com::query(source.0, &com::VK_SURFACE)?];
+    let device = com::vk_device(surfaces[0].0)?;
+    let other = com::vk_device(surfaces[1].0)?;
+    let client = com::vk_handles(device.0)?;
+    if com::vk_handles(other.0)? != client || (input.index == (*output).index) != read_write {
+        return Err(UNSUPPORTED);
+    }
+    let request = guarded(input, || -> Answer<VkPairRequest> {
+        Ok(VkPairRequest { client, images: [
+            com::vk_image(surfaces[0].0, input.layout)?,
+            com::vk_image(surfaces[1].0, (*output).layout)?,
+        ], bytes:input.layout.bytes, output_offset:(*output).device })
+    })?;
+    let mut pci = 0;
+    cuda(C32_NATIVE_VK_PAIR, &[input.device, NATIVE_VK_PREPARE, pointer(&request), pointer(&mut pci)])?;
+    traced("d3d10_bokeh_shared_output_import", &[input.index,(*output).index,pci,input.layout.bytes], || 0);
+    let shared_output = SharedOutput { texture:None, source, index:(*output).index, offset:(*output).device };
+    input.bokeh = Some(BokehStage { texture:com::Owned(0), interop:com::Owned(0), marker:true,
+        epoch:0, checked_epoch:0, return_interop:None, output_epoch:0, shared_output:Some(shared_output),
+        native:Some(NativeVkStage { device, _surfaces:surfaces }), return_token:0 });
+    Ok(())
+}
+
+unsafe fn prepare_bokeh_output(input: &Resource) -> Answer<SharedOutput> {
     // The registry lease keeps both registrations alive through this call.
-    let output = &*output;
+    let output = &*matched_bokeh_output(input)?;
     let source = com::query(output.source.0, &com::TEXTURE)?;
     let device = com::device(source.0)?;
     let texture = com::staging(device.0, source.0, true)?;
@@ -460,7 +539,7 @@ unsafe fn prepare_bokeh_output(input: &Resource) -> Answer<SharedOutput> {
     let status = traced("d3d10_bokeh_shared_output_import", &[input.index,output.index,pci,input.layout.bytes],
         || call(C32_BOKEH_IMPORT_OUTPUT,&[fd as u32,input.device,output.device,pci]));
     if status != 0 { return Err(status); }
-    Ok(SharedOutput { texture, source, index:output.index, offset:output.device })
+    Ok(SharedOutput { texture:Some(texture), source, index:output.index, offset:output.device })
 }
 
 fn bokeh_timeline_enabled() -> bool {
@@ -501,12 +580,17 @@ unsafe fn bokeh_flag_map(r: &mut Resource) -> Answer {
         // Retain a same-generation legacy input for the correctness oracle.
         // It is mapped only after the existing return fence.
         if !bokeh_timeline_without_oracle() { com::copy(r.context.0, r.staging.0, r.source.0); }
+        if let Some(native) = &stage.native {
+            return com::vk_submit(native.device.0, || cuda(C32_NATIVE_VK_PAIR,
+                &[r.device, NATIVE_VK_RELEASE, epoch]));
+        }
         com::copy(r.context.0, stage.texture.0, r.source.0);
         if let Some(output) = &stage.shared_output {
             // Seed the shared buffer with the last legacy frame before the
             // first use so a withheld marker preserves valid output.
-            if epoch == 1 { com::copy(r.context.0, output.texture.0, output.source.0); }
-            com::release_bokeh_pair(stage.return_interop.as_ref().ok_or(UNKNOWN)?.0, epoch, output.texture.0)
+            let texture = output.texture.as_ref().ok_or(UNKNOWN)?.0;
+            if epoch == 1 { com::copy(r.context.0, texture, output.source.0); }
+            com::release_bokeh_pair(stage.return_interop.as_ref().ok_or(UNKNOWN)?.0, epoch, texture)
         } else {
             com::transfer_bokeh_flag(stage.interop.0, true, epoch)
         }
@@ -558,7 +642,7 @@ unsafe fn bokeh_return(r: &mut Resource) -> Answer {
     let stage = r.bokeh.as_ref().ok_or(UNKNOWN)?;
     let mut used = 0;
     let timeline = stage.return_interop.as_ref();
-    let event_epoch = if timeline.is_some() { stage.epoch } else { 0 };
+    let event_epoch = if timeline.is_some() || stage.native.is_some() { stage.epoch } else { 0 };
     let output_offset = stage.shared_output.as_ref().map_or(0, |output| output.offset);
     static RETURN_TOKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     use std::sync::atomic::Ordering::Relaxed;
@@ -567,9 +651,15 @@ unsafe fn bokeh_return(r: &mut Resource) -> Answer {
     } else { event_epoch };
     cuda(C32_BOKEH_RETURN, &[r.device, pointer(&mut used), event_epoch, output_offset, token])?;
     if stage.marker {
-        if let Some(timeline) = timeline {
+        if stage.native.is_some() {
+            if let Err(error) = cuda(C32_NATIVE_VK_PAIR, &[r.device, NATIVE_VK_POST, event_epoch, token]) {
+                let _ = call(C32_BOKEH_WAIT_RETURN, &[token]);
+                return Err(error);
+            }
+        } else if let Some(timeline) = timeline {
             let queued = guarded(r, || match &stage.shared_output {
-                Some(output) => com::queue_bokeh_pair(timeline.0, stage.epoch, token, output.texture.0),
+                Some(output) => com::queue_bokeh_pair(timeline.0, stage.epoch, token,
+                    output.texture.as_ref().ok_or(UNKNOWN)?.0),
                 None => com::queue_bokeh_return(timeline.0, stage.epoch),
             });
             if let Err(error) = queued {
@@ -588,6 +678,7 @@ unsafe fn bokeh_return(r: &mut Resource) -> Answer {
         guarded(r, || com::transfer_bokeh(stage.interop.0, false))?;
         traced("d3d10_bokeh_return", &[r.index, r.device, used], || 0);
     }
+    r.bokeh.as_mut().ok_or(UNKNOWN)?.return_token = token;
     r.bokeh_active = false;
     Ok(())
 }
@@ -625,13 +716,14 @@ unsafe fn publish_bokeh_output(r: &mut Resource, t: timing::Leg) -> Answer<bool>
     });
     let Some(marker) = marker else { return Ok(false); };
     let same = std::ptr::eq(marker, r);
-    let (active, epoch, checked_epoch, output_epoch, timeline, texture) = {
+    let (active, epoch, checked_epoch, output_epoch, timeline, texture, native, origin, token) = {
         let input = if same { &*r } else { &*marker };
         let stage = input.bokeh.as_ref().ok_or(UNKNOWN)?;
         if stage.epoch == 0 { return Ok(false); } // Initial legacy Map/Unmap.
-        let texture = stage.shared_output.as_ref().map(|output| output.texture.0);
+        let texture = stage.shared_output.as_ref().and_then(|output| output.texture.as_ref()).map(|item| item.0);
         (input.bokeh_active, stage.epoch, stage.checked_epoch, stage.output_epoch,
-            stage.return_interop.as_ref().ok_or(UNKNOWN)?.0, texture)
+            stage.return_interop.as_ref().map_or(0, |item| item.0), texture,
+            stage.native.as_ref().map(|native| native.device.0), input.device, stage.return_token)
     };
     let resource = r.index;
     let step = |name| OracleStep { resource, epoch, name };
@@ -640,17 +732,29 @@ unsafe fn publish_bokeh_output(r: &mut Resource, t: timing::Leg) -> Answer<bool>
         step("d3d10_bokeh_output_precondition").record(UNKNOWN, checked_epoch);
         return Err(UNKNOWN);
     }
-    if let Some(texture) = texture {
+    if native.is_some() || texture.is_some() {
         if oracle {
-            let hr = traced("d3d10_bokeh_output_fence", &[r.index,epoch],
-                || com::check_bokeh_return(timeline, epoch));
+            if native.is_some() {
+                let status = traced("d3d10_bokeh_return_event", &[token], || call(C32_NATIVE_VK_PAIR,
+                    &[origin, NATIVE_VK_CHECK, epoch, token]));
+                if status != 0 { return Err(status); }
+            }
+            let hr = traced("d3d10_bokeh_output_fence", &[r.index,epoch], || {
+                if native.is_some() { 0 } else { com::check_bokeh_return(timeline, epoch) }
+            });
             if hr != 0 { return Err(UNKNOWN); }
             let status = traced("d3d10_bokeh_output_dtoh", &[r.index,epoch,r.layout.bytes],
                 || call(C32_DTOH,&[pointer(r.host.as_mut_ptr()),r.device,r.layout.bytes]));
             if status != 0 { return Err(status); }
         }
-        // DXVK emits the buffer-to-image copy after the queued return wait.
-        guarded(r,||com::copy(r.context.0,r.source.0,texture));
+        // The Vulkan acquire and copy must precede translated game draws.
+        if let Some(device) = native {
+            guarded(r, || com::vk_submit(device, || cuda(C32_NATIVE_VK_PAIR,
+                &[origin, NATIVE_VK_ACQUIRE, epoch])))?;
+        } else {
+            let texture = texture.ok_or(UNKNOWN)?;
+            guarded(r, || com::copy(r.context.0, r.source.0, texture));
+        }
         step("d3d10_bokeh_output_copy_to_texture_issued").record(0,r.layout.bytes);
         if oracle {
             let mut expected = Vec::new();
@@ -668,6 +772,7 @@ unsafe fn publish_bokeh_output(r: &mut Resource, t: timing::Leg) -> Answer<bool>
         input.bokeh.as_mut().ok_or(UNKNOWN)?.output_epoch = epoch;
         return Ok(true);
     }
+    if timeline == 0 { return Err(UNKNOWN); }
     wait_for_query(r,t,Some(step("d3d10_bokeh_output_query_before")))?;
     let hr = traced("d3d10_bokeh_output_fence", &[r.index,epoch],
         || com::check_bokeh_return(timeline, epoch));
