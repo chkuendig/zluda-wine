@@ -7,6 +7,7 @@ const UNKNOWN:i32=999;
 const ALREADY_MAPPED:i32=208;
 const NOT_MAPPED:i32=211;
 extern "system" {fn GetCurrentThreadId()->u32;fn GetTickCount64()->u64;fn Sleep(ms:u32);
+    fn GetModuleHandleExW(flags:u32,address:*const u16,module:*mut *mut c_void)->i32;
     fn GetStdHandle(which:u32)->*mut c_void;
     fn WriteFile(file:*mut c_void,data:*const c_void,bytes:u32,written:*mut u32,overlapped:*mut c_void)->i32;}
 
@@ -364,7 +365,7 @@ unsafe fn bokeh_prepare(r: &mut Resource) -> Answer {
         let mut pinned = std::ptr::null_mut();
         // DXVK can still call the completion entry while releasing the device.
         // FROM_ADDRESS | PIN keeps this opt-in bridge loaded until process exit.
-        if crate::pe_platform::GetModuleHandleExW(5, complete_bokeh_return as *const u16, &mut pinned) == 0 {
+        if GetModuleHandleExW(5, complete_bokeh_return as *const u16, &mut pinned) == 0 {
             return Err(UNSUPPORTED);
         }
         Some(com::query(texture.0, &com::BOKEH_RETURN)?)
