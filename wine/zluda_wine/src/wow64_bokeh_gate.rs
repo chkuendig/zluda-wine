@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 const FLAG_SIZE: usize = 65536;
 const FLAG_OFFSET: u64 = 4096;
 const HOST_FAILURE: i32 = 999;
-const DECK_HIP_WALLCLOCK_KHZ: i32 = 10016;
+const DECK_HIP_WALLCLOCK_KHZ: i32 = 10017; // HIP 7.2.4 hipDeviceAttributeWallClockRate.
 const SOURCE: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(concat!(
     include_str!("wow64_bokeh_gate.hip"), "\0").as_bytes()) };
 
