@@ -60,12 +60,13 @@ const _: () = {
     assert!(std::mem::size_of::<HipBufferDesc>() == 88);
 };
 
-struct Hip {
+#[derive(Clone, Copy)]
+pub(super) struct Hip {
     import: unsafe extern "C" fn(*mut usize, *const HipHandleDesc) -> i32,
     map: unsafe extern "C" fn(*mut u64, usize, *const HipBufferDesc) -> i32,
     read: unsafe extern "C" fn(*mut u8, u64, usize, i32) -> i32,
-    free: unsafe extern "C" fn(u64) -> i32,
-    destroy: unsafe extern "C" fn(usize) -> i32,
+    pub(super) free: unsafe extern "C" fn(u64) -> i32,
+    pub(super) destroy: unsafe extern "C" fn(usize) -> i32,
     get_device: unsafe extern "C" fn(*mut i32) -> i32,
     bus_id: unsafe extern "C" fn(*mut c_char, i32, i32) -> i32,
 }
@@ -92,6 +93,36 @@ impl Hip {
             get_device: symbol!("hipGetDevice"),
             bus_id: symbol!("hipDeviceGetPCIBusId"),
         })
+    }
+
+    pub(super) unsafe fn import_external(
+        &self, fd: i32, bytes: u64, label: &str, log: &ImportLog,
+    ) -> Result<(usize, u64), i32> {
+        let desc = HipHandleDesc {
+            kind: 1, // hipExternalMemoryHandleTypeOpaqueFd
+            handle: [fd as usize, 0],
+            size: bytes,
+            flags: 1, // hipExternalMemoryDedicated
+            reserved: [0; 16],
+        };
+        let mut imported = 0;
+        // Pinned CLR borrows the caller-owned fd for this call.
+        let status = (self.import)(&mut imported, &desc);
+        log.record(&format!("{label}.hipImportExternalMemory"), status, format_args!(
+            "fd={} kind={} bytes={} flags={} nonnull={}", fd, desc.kind, desc.size, desc.flags, imported != 0));
+        if status != 0 || imported == 0 {
+            return Err(UNSUPPORTED);
+        }
+        let desc = HipBufferDesc { offset: 0, size: bytes, flags: 0, reserved: [0; 16] };
+        let mut mapped = 0;
+        let status = (self.map)(&mut mapped, imported, &desc);
+        log.record(&format!("{label}.hipExternalMemoryGetMappedBuffer"), status, format_args!(
+            "bytes={} offset={} nonnull={}", desc.size, desc.offset, mapped != 0));
+        if status != 0 || mapped == 0 {
+            (self.destroy)(imported);
+            return Err(UNSUPPORTED);
+        }
+        Ok((imported, mapped))
     }
 
     unsafe fn verify_device(&self, expected_pci: u32, log: Option<&ImportLog>) -> Answer {
@@ -157,30 +188,7 @@ impl Alias {
         let mut readback = Vec::new();
         log.result("payload.readback", readback.try_reserve_exact(BYTES).map_err(|_| OOM))?;
         readback.resize(BYTES, 0);
-        let desc = HipHandleDesc {
-            kind: 1, // hipExternalMemoryHandleTypeOpaqueFd
-            handle: [fd.as_raw_fd() as usize, 0],
-            size: EXTENT,
-            flags: 1, // hipExternalMemoryDedicated
-            reserved: [0; 16],
-        };
-        let mut imported = 0;
-        // Pinned CLR borrows the FD for this call. OwnedFd closes it on exit.
-        let status = (hip.import)(&mut imported, &desc);
-        log.record("payload.hipImportExternalMemory", status, format_args!(
-            "fd={} kind={} bytes={} flags={} nonnull={}", fd.as_raw_fd(), desc.kind, desc.size, desc.flags, imported != 0));
-        if status != 0 || imported == 0 {
-            return Err(UNSUPPORTED);
-        }
-        let desc = HipBufferDesc { offset: 0, size: EXTENT, flags: 0, reserved: [0; 16] };
-        let mut mapped = 0;
-        let status = (hip.map)(&mut mapped, imported, &desc);
-        log.record("payload.hipExternalMemoryGetMappedBuffer", status, format_args!(
-            "bytes={} offset={} nonnull={}", desc.size, desc.offset, mapped != 0));
-        if status != 0 || mapped == 0 {
-            (hip.destroy)(imported);
-            return Err(UNSUPPORTED);
-        }
+        let (imported, mapped) = hip.import_external(fd.as_raw_fd(), EXTENT, "payload", log)?;
         Ok(Self {
             hip, imported, mapped, offset, pci, compared: false, used: false,
             binding: None, readback, gate: None,
@@ -324,7 +332,7 @@ impl State {
         let payload = log.result("arguments.payload_fd", payload.ok_or(INVALID))?;
         let mut alias = log.result("payload.import", Alias::import(payload, offset, args[2], &log))?;
         if let Some(fd) = flag {
-            match log.result("flag.import", Gate::import(&fd, destination, &log)) {
+            match log.result("flag.import", Gate::import(&fd, destination, alias.hip, &log)) {
                 Ok(gate) => alias.gate = Some(gate),
                 Err(error) => {
                     let _ = alias.close();

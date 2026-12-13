@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Bounded Vulkan-to-HIP hand-off for the private Bokeh witness.
 use super::*;
-use super::bokeh::ImportLog;
+use super::bokeh::{Hip, ImportLog};
 use std::os::fd::AsRawFd;
 
 const FLAG_SIZE: usize = 65536;
@@ -11,32 +11,21 @@ const DECK_HIP_WALLCLOCK_KHZ: i32 = 10017; // HIP 7.2.4 hipDeviceAttributeWallCl
 const SOURCE: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(concat!(
     include_str!("wow64_bokeh_gate.hip"), "\0").as_bytes()) };
 
+// Pinned HIP 7.2.4 hipPointerAttribute_t on x86_64.
 #[repr(C)]
-struct Location {
+#[derive(Default)]
+struct PointerAttributes {
     kind: i32,
     device: i32,
-}
-
-#[repr(C)]
-struct Access {
-    location: Location,
-    flags: i32,
-}
-
-// CLR 7.2.4 hipMemAllocationProp on the x86_64 Unix side.
-#[repr(C)]
-struct AllocationProps {
-    kind: i32,
-    handle_type: i32,
-    location: Location,
-    win32_metadata: *mut c_void,
-    flags: [u16; 2],
+    device_pointer: u64,
+    host_pointer: u64,
+    managed: i32,
+    flags: u32,
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<AllocationProps>() == 32);
-    assert!(std::mem::offset_of!(AllocationProps, win32_metadata) == 16);
-    assert!(std::mem::offset_of!(AllocationProps, flags) == 24);
+    assert!(std::mem::size_of::<PointerAttributes>() == 32);
+    assert!(std::mem::offset_of!(PointerAttributes, device_pointer) == 8);
 };
 
 macro_rules! hip_symbol {
@@ -50,16 +39,8 @@ macro_rules! hip_symbol {
 }
 
 struct Api {
-    import: unsafe extern "C" fn(*mut usize, usize, i32) -> i32,
-    reserve: unsafe extern "C" fn(*mut u64, usize, usize, u64, u64) -> i32,
-    map: unsafe extern "C" fn(u64, usize, usize, usize, u64) -> i32,
-    set_access: unsafe extern "C" fn(u64, usize, *const Access, usize) -> i32,
-    get_access: unsafe extern "C" fn(*mut u64, *const Location, u64) -> i32,
     range: unsafe extern "C" fn(*mut u64, *mut usize, u64) -> i32,
-    retain: unsafe extern "C" fn(*mut usize, u64) -> i32,
-    unmap: unsafe extern "C" fn(u64, usize) -> i32,
-    address_free: unsafe extern "C" fn(u64, usize) -> i32,
-    release: unsafe extern "C" fn(usize) -> i32,
+    pointer: unsafe extern "C" fn(*mut PointerAttributes, u64) -> i32,
     attribute: unsafe extern "C" fn(*mut i32, i32, i32) -> i32,
     load: unsafe extern "C" fn(*mut usize, *const u8) -> i32,
     function: unsafe extern "C" fn(*mut usize, usize, *const c_char) -> i32,
@@ -71,16 +52,8 @@ struct Api {
 impl Api {
     unsafe fn resolve(log: &ImportLog) -> Result<Self, i32> {
         Ok(Self {
-            import: hip_symbol!(log, "hipMemImportFromShareableHandle"),
-            reserve: hip_symbol!(log, "hipMemAddressReserve"),
-            map: hip_symbol!(log, "hipMemMap"),
-            set_access: hip_symbol!(log, "hipMemSetAccess"),
-            get_access: hip_symbol!(log, "hipMemGetAccess"),
             range: hip_symbol!(log, "hipMemGetAddressRange"),
-            retain: hip_symbol!(log, "hipMemRetainAllocationHandle"),
-            unmap: hip_symbol!(log, "hipMemUnmap"),
-            address_free: hip_symbol!(log, "hipMemAddressFree"),
-            release: hip_symbol!(log, "hipMemRelease"),
+            pointer: hip_symbol!(log, "hipPointerGetAttributes"),
             attribute: hip_symbol!(log, "hipDeviceGetAttribute"),
             load: hip_symbol!(log, "hipModuleLoadData"),
             function: hip_symbol!(log, "hipModuleGetFunction"),
@@ -97,32 +70,6 @@ fn check(code: i32) -> Answer {
 fn checked(log: &ImportLog, stage: &str, code: i32, fields: std::fmt::Arguments<'_>) -> Answer {
     log.record(stage, code, fields);
     check(code)
-}
-
-unsafe fn log_granularity(log: &ImportLog, device: i32) {
-    let symbol = match crate::unix_wrappers::symbol(b"hipMemGetAllocationGranularity\0") {
-        Ok(symbol) => symbol,
-        Err(error) => {
-            log.record("flag.granularity.resolve", error.0.get() as i32, format_args!(""));
-            return;
-        }
-    };
-    let query: unsafe extern "C" fn(*mut usize, *const AllocationProps, i32) -> i32 =
-        std::mem::transmute(symbol);
-    let props = AllocationProps {
-        kind: 1, // hipMemAllocationTypePinned
-        handle_type: 1, // hipMemHandleTypePosixFileDescriptor
-        location: Location { kind: 1, device },
-        win32_metadata: std::ptr::null_mut(),
-        flags: [0; 2],
-    };
-    for (option, mode) in [(0, "minimum"), (1, "recommended")] {
-        let mut granularity = 0;
-        let status = query(&mut granularity, &props, option);
-        log.record("flag.hipMemGetAllocationGranularity", status, format_args!(
-            "mode={mode} device={device} handle_type={} bytes={FLAG_SIZE} granularity={granularity}",
-            props.handle_type));
-    }
 }
 
 unsafe fn compiler_log_tail(compiler: &crate::unix_wrappers::BokehCompiler, program: usize)
@@ -204,7 +151,7 @@ pub(super) struct Gate {
     api: Api,
     handle: usize,
     flag: u64,
-    mapped: bool,
+    hip: Hip,
     completion: u64,
     module: usize,
     kernel: usize,
@@ -215,9 +162,11 @@ pub(super) struct Gate {
 }
 
 impl Gate {
-    pub(super) unsafe fn import(fd: &impl AsRawFd, destination: u64, log: &ImportLog) -> Result<Self, i32> {
+    pub(super) unsafe fn import(
+        fd: &impl AsRawFd, destination: u64, hip: Hip, log: &ImportLog,
+    ) -> Result<Self, i32> {
         let mut this = Self {
-            api: log.result("flag.resolve", Api::resolve(log))?, handle: 0, flag: 0, mapped: false, completion: 0,
+            api: log.result("flag.resolve", Api::resolve(log))?, handle: 0, flag: 0, hip, completion: 0,
             module: 0, kernel: 0, destination, max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle,
         };
         let result = log.result("flag.init", this.init(fd, log));
@@ -243,34 +192,25 @@ impl Gate {
         let status = (self.api.function)(&mut self.kernel, self.module, c"copy_bokeh_after_epoch".as_ptr());
         checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=copy_bokeh_after_epoch"))?;
 
-        // CLR 7.2.4 takes a POSIX FD by value and borrows it for the import.
-        if log.enabled() {
-            log_granularity(log, device);
+        (self.handle, self.flag) = self.hip.import_external(fd.as_raw_fd(), FLAG_SIZE as u64, "flag", log)?;
+        if self.flag % std::mem::align_of::<u32>() as u64 != 0 {
+            return Err(UNSUPPORTED);
         }
-        let status = (self.api.import)(&mut self.handle, fd.as_raw_fd() as usize, 1);
-        checked(log, "flag.hipMemImportFromShareableHandle", status, format_args!(
-            "fd={} handle_type=1 bytes={FLAG_SIZE} nonnull={}", fd.as_raw_fd(), self.handle != 0))?;
-        let status = (self.api.reserve)(&mut self.flag, FLAG_SIZE, FLAG_SIZE, 0, 0);
-        checked(log, "flag.hipMemAddressReserve", status, format_args!("bytes={FLAG_SIZE} align={FLAG_SIZE} nonnull={}", self.flag != 0))?;
-        if self.flag == 0 || self.flag % FLAG_SIZE as u64 != 0 { return Err(UNSUPPORTED); }
-        checked(log, "flag.hipMemMap", (self.api.map)(self.flag, FLAG_SIZE, 0, self.handle, 0),
-            format_args!("bytes={FLAG_SIZE} offset=0 word_offset={FLAG_OFFSET}"))?;
-        self.mapped = true;
-        let access = Access { location: Location { kind: 1, device }, flags: 3 };
-        checked(log, "flag.hipMemSetAccess", (self.api.set_access)(self.flag, FLAG_SIZE, &access, 1),
-            format_args!("device={device} flags={}", access.flags))?;
-        let mut rights = 0;
+        let flag_word = self.flag.checked_add(FLAG_OFFSET).ok_or(UNSUPPORTED)?;
         let mut base = 0;
-        let mut size = 0;
-        let mut allocation = 0;
-        let status = (self.api.get_access)(&mut rights, &access.location, self.flag);
-        checked(log, "flag.hipMemGetAccess", status, format_args!("rights={rights}"))?;
-        let status = (self.api.range)(&mut base, &mut size, self.flag + FLAG_OFFSET);
-        checked(log, "flag.hipMemGetAddressRange", status, format_args!("bytes={size} base_matches={}", base == self.flag))?;
-        // This CLR lookup does not add a reference.
-        let status = (self.api.retain)(&mut allocation, self.flag);
-        checked(log, "flag.hipMemRetainAllocationHandle", status, format_args!("handle_matches={}", allocation == self.handle))?;
-        if rights != 3 || base != self.flag || size != FLAG_SIZE || allocation != self.handle {
+        let mut bytes = 0;
+        let status = (self.api.range)(&mut base, &mut bytes, flag_word);
+        checked(log, "flag.hipMemGetAddressRange", status, format_args!(
+            "bytes={bytes} base_matches={} base_null={}", base == self.flag, base == 0))?;
+        let mut attributes = PointerAttributes::default();
+        let status = (self.api.pointer)(&mut attributes, flag_word);
+        checked(log, "flag.hipPointerGetAttributes", status, format_args!(
+            "device={} expected={device} pointer_matches={}", attributes.device,
+            attributes.device_pointer == flag_word))?;
+        // The external-buffer view may have a null SVM base in pinned CLR.
+        if bytes != FLAG_SIZE || (base != 0 && base != self.flag) ||
+            attributes.device != device || attributes.device_pointer != flag_word
+        {
             return Err(UNSUPPORTED);
         }
         log.result("flag.cuMemAlloc_v2", native("cuMemAlloc_v2", &[mutable(&mut self.completion), 4]))?;
@@ -349,16 +289,12 @@ impl Gate {
             native("cuMemFree_v2", &[self.completion])?;
             self.completion = 0;
         }
-        if self.mapped {
-            check((self.api.unmap)(self.flag, FLAG_SIZE))?;
-            self.mapped = false;
-        }
         if self.flag != 0 {
-            check((self.api.address_free)(self.flag, FLAG_SIZE))?;
+            check((self.hip.free)(self.flag))?;
             self.flag = 0;
         }
         if self.handle != 0 {
-            check((self.api.release)(self.handle))?;
+            check((self.hip.destroy)(self.handle))?;
             self.handle = 0;
         }
         Ok(())
