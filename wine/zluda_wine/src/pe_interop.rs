@@ -6,6 +6,8 @@ use crate::{cuda::*,unixlib,d3d11 as com};
 #[cfg(not(windows))] use crate::interop_tests::{os,raw,available,callbacks as pe_callbacks};
 use std::{ffi::c_void,cell::UnsafeCell,sync::atomic::{AtomicBool,AtomicUsize,Ordering}};
 use crate::pe_sync::{Mutex,Once};
+#[path = "pe_interop_coverage.rs"]
+mod coverage;
 #[derive(Default)]
 struct Resource {texture:usize,staging:usize,context:usize,multithread:usize,ready:usize,identity:usize,cuda:usize,array:usize,pixels:usize,width:u32,height:u32,event:usize,mapped:bool,pending:bool,poisoned:bool,primed:bool,flags:u32,ceiling_id:usize,normal_cycles:u16,ceiling_logged:bool}
 struct Node {next:usize,data:UnsafeCell<Resource>}
@@ -26,7 +28,7 @@ impl Lease {
 }
 impl Drop for Lease {fn drop(&mut self){REGISTRY.lock().owner=None;}}
 // Knight-only diagnostic. Warm the normal relay before leaving its data stale.
-const WARM_CYCLES: u16 = 120;
+const WARM_CYCLES: u16 = 3;
 static CEILING_IDS: AtomicUsize = AtomicUsize::new(1);
 
 fn ceiling_enabled() -> bool {
@@ -42,16 +44,15 @@ fn skip_exchange(t: &Resource) -> bool {
 }
 
 fn ceiling_receipt(t: &Resource, event: &str) -> CUresult {
-    use std::io::Write;
-    let path = std::env::var_os("ZLUDA_WINE_D3D11_CEILING_LOG").ok_or(CUerror::INVALID_VALUE)?;
-    let epoch_ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| CUerror::UNKNOWN)?.as_nanos();
-    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path)
-        .map_err(|_| CUerror::UNKNOWN)?;
-    writeln!(log, "KNIGHT_CEILING mode=full event={event} pid={} epoch_ns={epoch_ns} resource={} warm_cycles={} width={} height={} flags={}",
-             std::process::id(), t.ceiling_id, t.normal_cycles, t.width, t.height, t.flags)
-        .map_err(|_| CUerror::UNKNOWN)
+    coverage::receipt(|epoch_ns| format!(
+        "KNIGHT_CEILING mode=full event={event} pid={} epoch_ns={epoch_ns} resource={} warm_cycles={} width={} height={} flags={}\n",
+        std::process::id(), t.ceiling_id, t.normal_cycles, t.width, t.height, t.flags,
+    ))?;
+    coverage::start()
 }
+
+#[cfg(test)]
+pub(crate) use coverage::sample as ceiling_test_sample;
 
 unsafe fn lookup(s:&State,handle:usize)->*mut Node {let mut n=s.head;while n!=0 {if n==handle{return n as *mut Node;}n=(*(n as *const Node)).next;}std::ptr::null_mut()}
 unsafe fn find(handle:CUgraphicsResource)->*mut Node {lookup(&REGISTRY.lock(),handle as usize)}
@@ -141,20 +142,21 @@ unsafe fn wait_batch(count:u32,handles:*mut CUgraphicsResource)->CUresult {
         loop {let hr=protected(t,||com::data(t.context,t.ready));if hr==0{break;}if hr!=1 || os::GetTickCount64().wrapping_sub(start)>=30000{return Err(CUerror::UNKNOWN);}os::Sleep(if attempt<4{0}else{1});attempt+=1;}
     }}Ok(())
 }
-unsafe fn batch(count:u32,handles:*mut CUgraphicsResource,stream:CUstream,unmap:bool,ptsz:bool)->Option<CUresult> {
+unsafe fn batch(count:u32,handles:*mut CUgraphicsResource,stream:CUstream,unmap:bool,ptsz:bool,skipped:&mut bool)->Option<CUresult> {
     if !crate::interop::enabled(){return Some(Err(CUerror::NOT_SUPPORTED));}
     if !ACTIVE.load(Ordering::Acquire) || handles.is_null(){return None;}
     let found={let s=REGISTRY.lock();(0..count).filter(|i|!lookup(&s,*handles.add(*i as usize) as usize).is_null()).count()};
     if found==0{return None;}if found!=count as usize{return Some(Err(CUerror::NOT_SUPPORTED));}
     Some((||{
         let _lease=Lease::acquire()?;
+        let mut all_skipped = true;
         for i in 0..count {let handle=*handles.add(i as usize);for j in 0..i{if *handles.add(j as usize)==handle{return Err(CUerror::INVALID_VALUE);}}
             let node=find(handle);if node.is_null(){return Err(CUerror::INVALID_HANDLE);}let t=value(node);current(t)?;
             if skip_exchange(t) {
                 // A completed normal Unmap has drained staging. A violated
                 // invariant cannot cause a hidden wait inside the ceiling arm.
                 if t.poisoned || t.pending {return Err(CUerror::UNKNOWN);}
-            }else{drain(t)?;}
+            }else{all_skipped=false;drain(t)?;}
             if t.mapped!=unmap{return Err(if unmap{CUerror::NOT_MAPPED}else{CUerror::ALREADY_MAPPED});}
         }
         if !unmap {
@@ -185,10 +187,24 @@ unsafe fn batch(count:u32,handles:*mut CUgraphicsResource,stream:CUstream,unmap:
             }
             t.mapped = !unmap;
         }
+        *skipped = all_skipped;
         Ok(())
     })())
 }
-macro_rules! batches {($name:ident,$unmap:expr,$ptsz:expr)=>{#[no_mangle] pub unsafe extern "system" fn $name(count:u32,handles:*mut CUgraphicsResource,stream:CUstream)->CUresult {batch(count,handles,stream,$unmap,$ptsz).unwrap_or_else(||raw(stringify!($name),&[u64::from(count),unixlib::pack(handles),unixlib::pack(stream)]))}};}
+macro_rules! batches {
+    ($name:ident,$unmap:expr,$ptsz:expr)=>{
+        #[no_mangle]
+        pub unsafe extern "system" fn $name(count:u32,handles:*mut CUgraphicsResource,stream:CUstream)->CUresult {
+            let mut skipped = false;
+            let result = batch(count,handles,stream,$unmap,$ptsz,&mut skipped)
+                .unwrap_or_else(||raw(stringify!($name),&[u64::from(count),unixlib::pack(handles),unixlib::pack(stream)]));
+            if ceiling_enabled() && crate::interop::enabled() {
+                coverage::count($unmap, skipped && result.is_ok());
+            }
+            result
+        }
+    };
+}
 batches!(cuGraphicsMapResources,false,false);batches!(cuGraphicsMapResources_ptsz,false,true);batches!(cuGraphicsUnmapResources,true,false);batches!(cuGraphicsUnmapResources_ptsz,true,true);
 unsafe fn resource(handle:CUgraphicsResource,operation:u32,out:*mut c_void,a:u32,b:u32)->Option<CUresult> {
     if !crate::interop::enabled(){return Some(Err(CUerror::NOT_SUPPORTED));}

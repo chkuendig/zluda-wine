@@ -129,7 +129,7 @@ fn knight_ceiling_warms_then_skips_only_for_knight() {
         let mut handle = std::ptr::null_mut();
         unsafe {
             api::cuGraphicsD3D11RegisterResource(&mut handle, objects()[1] as *mut _, 0).unwrap();
-            for cycle in 0..120 {
+            for cycle in 0..3 {
                 let input = cycle as u8;
                 IMAGES.lock().unwrap().texture[0] = input;
                 api::cuGraphicsMapResources(1, &mut handle, stream).unwrap();
@@ -146,7 +146,7 @@ fn knight_ceiling_warms_then_skips_only_for_knight() {
             let mut array = std::ptr::null_mut();
             api::cuGraphicsSubResourceGetMappedArray(&mut array, handle, 0, 0).unwrap();
             assert_eq!(array as usize, 0x30);
-            assert_eq!(IMAGES.lock().unwrap().cuda[0], if mode == "full" { 120 } else { 250 });
+            assert_eq!(IMAGES.lock().unwrap().cuda[0], if mode == "full" { 3 } else { 250 });
             IMAGES.lock().unwrap().cuda[0] = 251;
             api::cuGraphicsUnmapResources_ptsz(1, &mut handle, stream).unwrap();
 
@@ -155,13 +155,15 @@ fn knight_ceiling_warms_then_skips_only_for_knight() {
                 assert_eq!(COM_SECTIONS.load(Relaxed), com_sections);
                 assert_eq!(IMAGES.lock().unwrap().texture[0], 250);
                 assert_eq!(api::cuGraphicsUnmapResources(1, &mut handle, stream), Err(CUerror::NOT_MAPPED));
+                api::ceiling_test_sample().unwrap();
                 let receipt = std::fs::read_to_string(log).unwrap();
-                let rows: Vec<_> = receipt.lines().collect();
+                let rows: Vec<_> = receipt.lines().filter(|row| !row.contains("event=coverage")).collect();
                 assert_eq!(rows.len(), 2);
                 assert!(rows[0].starts_with("KNIGHT_CEILING mode=full event=register "));
                 assert!(rows[0].contains("resource=1 warm_cycles=0 width=2 height=1"));
                 assert!(rows[1].starts_with("KNIGHT_CEILING mode=full event=activate "));
-                assert!(rows[1].contains("resource=1 warm_cycles=120 width=2 height=1"));
+                assert!(rows[1].contains("resource=1 warm_cycles=3 width=2 height=1"));
+                assert!(receipt.lines().any(|row| row.contains("map_skipped=1 map_normal=3 unmap_skipped=1 unmap_normal=4")));
             } else {
                 assert!(CALLS.load(Relaxed) - raw_calls > 3);
                 assert!(COM_SECTIONS.load(Relaxed) > com_sections);
