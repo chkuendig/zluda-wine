@@ -30,6 +30,10 @@ impl Resource {
     }
 }
 
+pub(super) unsafe fn registration_refused(t: &super::Resource, error: CUerror) {
+    let _ = call(relay::REGISTER_REFUSED, u64::from(error.0.get()), u64::from(t.width), u64::from(t.height));
+}
+
 unsafe fn reference(t: &super::Resource) -> CUresult {
     protected(t,||com::flush(t.context));
     let mapped = stage(t,true)?;
@@ -44,7 +48,11 @@ unsafe fn reference(t: &super::Resource) -> CUresult {
 
 pub(super) unsafe fn transfer(t: &super::Resource, stream: CUstream, ptsz: bool, unmap: bool) -> CUresult {
     let resource = t.shared.as_ref().ok_or(CUerror::INVALID_HANDLE)?;
-    let stream = if ptsz && stream.0.is_null() { 2 } else { unixlib::pack(stream) };
+    let stream = match unixlib::pack(stream) {
+        0 if ptsz => 2,
+        0 | 1 => 0,
+        stream => stream,
+    };
     let oracle = relay::oracle();
     let id = resource.id;
     if !unmap {

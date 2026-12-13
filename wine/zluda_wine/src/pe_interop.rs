@@ -80,6 +80,7 @@ pub unsafe extern "system" fn cuGraphicsD3D11RegisterResource(out:*mut CUgraphic
         match shared::Resource::open(&t) {
             Ok(resource) => t.shared = Some(resource),
             Err(error) => {
+                shared::registration_refused(&t, error);
                 std::alloc::dealloc(node.cast(),std::alloc::Layout::new::<Node>());
                 let _ = raw("cuArrayDestroy",&[t.array as u64]);
                 cleanup(&t);

@@ -2,7 +2,10 @@
 //! Native CUDA array adapters for the shared Vulkan flag and return timeline.
 use super::{bokeh::{wait_native_return, Hip, ImportLog, ReturnEvent}, bokeh_gate::Gate, native_vk::Pair, *};
 use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_relay_protocol as relay};
-use std::{collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, Ordering}};
+use std::{
+    collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 const FAILED: i32 = 999;
 const DEVICE_MEMORY: CUmemorytype = CUmemorytype(2);
@@ -27,6 +30,31 @@ struct Resource {
 static RESOURCES: Mutex<BTreeMap<u64, Resource>> = Mutex::new(BTreeMap::new());
 static NEXT_RESOURCE: Mutex<u64> = Mutex::new(1);
 static TOKEN: AtomicU32 = AtomicU32::new(1);
+static TIMING: Mutex<Timing> = Mutex::new(Timing { uploads: 0, deliveries: 0, last: None });
+
+struct Timing {
+    uploads: u64,
+    deliveries: u64,
+    last: Option<Instant>,
+}
+
+fn sample_timing(operation: u64, log: &ImportLog) {
+    if !log.enabled() { return; }
+    let Ok(mut timing) = TIMING.lock() else { return; };
+    match operation {
+        relay::UPLOAD => timing.uploads += 1,
+        relay::ACQUIRE => timing.deliveries += 1,
+        _ => return,
+    }
+    let now = Instant::now();
+    if timing.last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1)) {
+        timing.last = Some(now);
+        if let Ok(epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            log.record("array.sample", 0, format_args!(
+                "realtime_ns={} uploads={} deliveries={}", epoch.as_nanos(), timing.uploads, timing.deliveries));
+        }
+    }
+}
 
 unsafe fn current_context() -> Result<usize, i32> {
     let mut context = 0usize;
@@ -128,7 +156,7 @@ impl Resource {
         if actual == expected { Ok(()) } else { Err(FAILED) }
     }
 
-    unsafe fn return_epoch(&mut self, stream: u64, publish: bool) -> Answer {
+    unsafe fn return_epoch(&mut self, stream: u64, publish: bool) -> Result<u32, i32> {
         let (mapped_stream, thread) = self.stream.ok_or(INVALID)?;
         if stream != mapped_stream || (stream == 2 && thread != std::thread::current().id()) {
             return Err(UNSUPPORTED);
@@ -151,7 +179,7 @@ impl Resource {
         }
         if self.oracle { self.pair.check(self.epoch, token)?; }
         self.stream = None;
-        Ok(())
+        Ok(token)
     }
 
     unsafe fn close(&mut self) -> Answer {
@@ -183,6 +211,10 @@ impl Resource {
 unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     if !relay::enabled() { return Err(UNSUPPORTED); }
     let [operation, id, a, b, ..] = call.args;
+    if operation == relay::REGISTER_REFUSED {
+        ImportLog::open().record("array.register_refused", id as i32, format_args!("width={a} height={b}"));
+        return Ok(());
+    }
     let mut resources = RESOURCES.lock().map_err(|_| FAILED)?;
     if operation == relay::PREPARE {
         if id == 0 || resources.len() == 256 { return Err(INVALID); }
@@ -202,13 +234,13 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     let result = match operation {
         relay::RELEASE => {
             let epoch = resource.epoch.checked_add(1).ok_or(FAILED)?;
-            resource.pair.release(epoch)?;
-            resource.epoch = epoch;
-            call.args[2] = u64::from(epoch);
-            Ok(())
+            resource.pair.release(epoch).map(|()| {
+                resource.epoch = epoch;
+                call.args[2] = u64::from(epoch);
+            })
         }
         relay::UPLOAD => resource.upload(a, b),
-        relay::RETURN => resource.return_epoch(a, b != 0),
+        relay::RETURN => resource.return_epoch(a, b != 0).map(|token| call.args[4] = u64::from(token)),
         relay::ACQUIRE => resource.pair.acquire(resource.epoch, a != 0),
         relay::COMPARE_OUTPUT => resource.compare(a),
         relay::CLOSE => resource.close(),
@@ -216,7 +248,12 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     };
     if resource.oracle || result.is_err() {
         resource.log.record("array.operation", result.as_ref().err().copied().unwrap_or(0), format_args!(
-            "resource={id} operation={operation} epoch={} publish={}", resource.epoch, b != 0));
+            "resource={id} operation={operation} epoch={} publish={} verified_bytes={} token={}",
+            resource.epoch, b != 0, if result.is_ok() && resource.oracle &&
+                matches!(operation, relay::UPLOAD | relay::COMPARE_OUTPUT) { resource.bytes() } else { 0 },
+            call.args[4]));
+    } else {
+        sample_timing(operation, &resource.log);
     }
     if operation == relay::CLOSE && result.is_ok() { resources.remove(&id); }
     result
