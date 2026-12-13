@@ -157,6 +157,8 @@ pub(super) struct Gate {
     kernel: usize,
     publish_kernel: usize,
     destination: u64,
+    bytes: usize,
+    snapshot: u64,
     max_ticks: u64,
     last_epoch: u32,
     epoch: Epoch,
@@ -164,13 +166,20 @@ pub(super) struct Gate {
 
 impl Gate {
     pub(super) unsafe fn import(
-        fd: &impl AsRawFd, destination: u64, hip: Hip, log: &ImportLog,
+        fd: &impl AsRawFd, destination: u64, hip: Hip, bytes: usize, read_write: bool, log: &ImportLog,
     ) -> Result<Self, i32> {
         let mut this = Self {
             api: log.result("flag.resolve", Api::resolve(log))?, handle: 0, flag: 0, hip, completion: 0,
-            module: 0, kernel: 0, publish_kernel: 0, destination, max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle,
+            module: 0, kernel: 0, publish_kernel: 0, destination, bytes, snapshot: 0,
+            max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle,
         };
-        let result = log.result("flag.init", this.init(fd, log));
+        let result = log.result("flag.init", this.init(fd, log)).and_then(|()| {
+            if read_write && !super::bokeh::without_oracle() {
+                log.result("flag.oracle_snapshot", native("cuMemAlloc_v2",
+                    &[mutable(&mut this.snapshot), bytes as u64]))?;
+            }
+            Ok(())
+        });
         if let Err(error) = result {
             let _ = this.close();
             return Err(error);
@@ -244,9 +253,9 @@ impl Gate {
         if stream != 0 { return Err(UNSUPPORTED); }
         let args = [
             self.flag + FLAG_OFFSET, u64::from(epoch), self.max_ticks, source, self.destination,
-            self.completion,
+            self.completion, (self.bytes / 4) as u64, self.snapshot,
         ];
-        let mut pointers: [*mut c_void; 6] = args.each_ref()
+        let mut pointers: [*mut c_void; 8] = args.each_ref()
             .map(|arg| std::ptr::from_ref(arg).cast_mut().cast());
         self.epoch = Epoch::Queued(epoch);
         check((self.api.launch)(self.kernel, 1, 1, 1, 256, 1, 1, 0, stream,
@@ -271,7 +280,8 @@ impl Gate {
     }
 
     pub(super) fn comparison_address(&self) -> Result<u64, i32> {
-        if matches!(self.epoch, Epoch::Verified(_)) { Ok(self.destination) } else { Err(INVALID) }
+        if !matches!(self.epoch, Epoch::Verified(_)) { return Err(INVALID); }
+        Ok(if self.snapshot != 0 { self.snapshot } else { self.destination })
     }
 
     pub(super) fn compared(&mut self) {
@@ -293,9 +303,10 @@ impl Gate {
         if self.publish_kernel == 0 || self.epoch != expected {
             return Err(INVALID);
         }
-        let args = [self.completion, u64::from(epoch), source, output];
+        let words = (self.bytes / 4) as u32;
+        let args = [self.completion, u64::from(epoch), source, output, u64::from(words)];
         let mut pointers = args.each_ref().map(|arg| std::ptr::from_ref(arg).cast_mut().cast::<c_void>());
-        check((self.api.launch)(self.publish_kernel, 1000, 1, 1, 256, 1, 1, 0, 0,
+        check((self.api.launch)(self.publish_kernel, words.div_ceil(256), 1, 1, 256, 1, 1, 0, 0,
             pointers.as_mut_ptr(), std::ptr::null_mut()))?;
         self.epoch = Epoch::Idle;
         Ok(())
@@ -310,6 +321,10 @@ impl Gate {
         if self.completion != 0 {
             native("cuMemFree_v2", &[self.completion])?;
             self.completion = 0;
+        }
+        if self.snapshot != 0 {
+            native("cuMemFree_v2", &[self.snapshot])?;
+            self.snapshot = 0;
         }
         if self.flag != 0 {
             check((self.hip.free)(self.flag))?;

@@ -63,8 +63,8 @@ impl State {
             }
             C32_CTX_SYNC => {
                 native("cuCtxSynchronize", &[])?;
-                if let Some(gate) = self.context_mut().bokeh.as_mut().and_then(|alias| alias.gate.as_mut()) {
-                    gate.verify_after_sync()?;
+                for alias in &mut self.context_mut().bokeh {
+                    if let Some(gate) = alias.gate.as_mut() { gate.verify_after_sync()?; }
                 }
                 Ok(())
             }
@@ -200,13 +200,13 @@ impl State {
                     .filter(|&n| n <= u32::MAX as usize).ok_or(INVALID)?;
                 let device = self.translate(a[2], span as u32)?;
                 let texture = self.handles[h].native as u64;
-                if let Some(alias) = &mut self.context_mut().bokeh {
+                if let Some(alias) = self.context_mut().bokeh.iter_mut().find(|alias| alias.offset == a[2]) {
                     if alias.bind(texture, a[2], a[3], row, span, &d, device)? {
                         return Ok(());
                     }
                 }
                 native("cuTexRefSetAddress2D_v3", &[texture, address(&d), device, a[3] as u64])?;
-                if let Some(alias) = &mut self.context_mut().bokeh {
+                for alias in &mut self.context_mut().bokeh {
                     alias.unbound(texture);
                     alias.note_gated_binding(a[2], a[3], row, span)?;
                 }
@@ -237,7 +237,7 @@ impl State {
                         let address = if a[1] == 0 { 0 } else { self.translate(a[1], a[2].max(1))? };
                         let mut offset = 0usize;
                         native("cuTexRefSetAddress_v2", &[mutable(&mut offset), value, address, x[2]])?;
-                        if let Some(alias) = &mut self.context_mut().bokeh {
+                        for alias in &mut self.context_mut().bokeh {
                             alias.unbound(value);
                         }
                         if offset > u32::MAX as usize { return Err(UNSUPPORTED); }

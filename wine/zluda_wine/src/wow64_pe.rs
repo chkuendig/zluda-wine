@@ -31,6 +31,7 @@ pub unsafe extern "system" fn DllMain(module: *mut c_void, reason: u32, _: *mut 
 // export (name, status, microseconds, PE32 argument words) to <path>.<pid>.
 // When unset, each call costs one acquire load of the cached zero handle.
 static TRACE: OnceLock<usize> = OnceLock::new();
+static TRACE_WRITES: Mutex<()> = Mutex::new(());
 unsafe fn open_trace() -> usize {
     let Ok(path) = std::env::var("ZLUDA_WINE_CALL_LOG") else { return 0; };
     if path.is_empty() || path.contains('\0') { return 0; }
@@ -62,6 +63,7 @@ pub(super) unsafe fn trace_open() -> bool { *TRACE.get_or_init(|| open_trace()) 
 pub(super) unsafe fn trace_text(text: &[u8]) -> bool {
     let handle = *TRACE.get_or_init(|| open_trace());
     if handle == 0 { return false; }
+    let _write = TRACE_WRITES.lock();
     let mut written = 0u32;
     let ok = WriteFile(handle as *mut c_void, text.as_ptr().cast(), text.len() as u32, &mut written, std::ptr::null_mut());
     ok != 0 && written as usize == text.len()
@@ -80,8 +82,7 @@ pub(super) unsafe fn traced(name: &str, args: &[u32], body: impl FnOnce() -> i32
     let mut line = [0u8; 256];
     let len = crate::wow64_trace::trace_line(&mut line, start, GetCurrentThreadId(), name, status,
                                               end.saturating_sub(start), args);
-    let mut written = 0u32;
-    WriteFile(handle as *mut c_void, line.as_ptr().cast(), len as u32, &mut written, std::ptr::null_mut());
+    trace_text(&line[..len]);
     status
 }
 /// Generated body of every unsupported PE32 export.

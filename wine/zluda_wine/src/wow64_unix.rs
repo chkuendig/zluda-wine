@@ -35,11 +35,11 @@ struct Handle {
 struct Allocation { offset: u32, bytes: u32, reserved: u32, owner: u32 }
 struct Context {
     native: usize, pool: u64, id: u32, refs: u32, ranges: [Allocation; MAX_ALLOCS],
-    bokeh: Option<bokeh::Alias>,
+    bokeh: Vec<bokeh::Alias>,
 }
 impl Default for Context {
     fn default() -> Self { Self { native: 0, pool: 0, id: 0, refs: 0,
-        ranges: [Allocation::default(); MAX_ALLOCS], bokeh: None } }
+        ranges: [Allocation::default(); MAX_ALLOCS], bokeh: Vec::new() } }
 }
 struct State {
     ready: bool, generation: u32, handles: Vec<Handle>, contexts: Vec<Context>,
@@ -122,9 +122,10 @@ impl State {
         if previous != value { native("cuCtxPushCurrent_v2", &[value as u64])?; }
         self.active = Some(ctx);
         let mut result = Ok(());
-        if let Some(alias) = self.contexts[ctx].bokeh.as_mut() {
+        while let Some(alias) = self.contexts[ctx].bokeh.last_mut() {
             result = alias.close();
-            if result.is_ok() { self.contexts[ctx].bokeh = None; }
+            if result.is_err() { break; }
+            self.contexts[ctx].bokeh.pop();
         }
         if result.is_ok() && self.contexts[ctx].pool != 0 {
             result = native("cuMemFree_v2", &[self.contexts[ctx].pool]);

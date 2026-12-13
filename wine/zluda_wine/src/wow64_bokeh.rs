@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Verification path for one read-only D3D10 texture. Only the pitched
-//! texture setter may see the HIP-managed alias.
+//! Private D3D10 staging imports for JC2. The copy-free pitched Bokeh
+//! binding remains limited to its original read-only layout.
 use super::{bokeh_gate::Gate, ops::ArrayDescriptor, *};
 use std::{fmt, fs::{File, OpenOptions}, io::Write, os::unix::fs::OpenOptionsExt};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -9,8 +9,25 @@ use std::time::{Duration, Instant};
 const BYTES: usize = 640 * 400 * 4;
 const PITCH: u32 = 640 * 4;
 const EXTENT: u64 = 1 << 20;
+const WATER_SMALL: u32 = 1 << 20;
+const WATER_LARGE: u32 = 1 << 22;
+
+fn share_bytes(bytes: u32) -> Result<(usize, u64), i32> {
+    match bytes {
+        0 => Ok((BYTES, EXTENT)),
+        WATER_SMALL | WATER_LARGE if async_enabled() => Ok((bytes as usize, bytes as u64)),
+        _ => Err(UNSUPPORTED),
+    }
+}
+
+pub(super) fn without_oracle() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| [("SteamAppId", "8190"), ("ZLUDA_WINE_BOKEH_FLAG", "1"),
+        ("ZLUDA_WINE_BOKEH_RETURN", "1"), ("ZLUDA_WINE_BOKEH_ORACLE", "0")]
+        .iter().all(|&(key, value)| std::env::var_os(key).is_some_and(|actual| actual == value)))
+}
 const FAILED: i32 = 999;
-const RETURN_SLOTS: usize = 8;
+const RETURN_SLOTS: usize = 24;
 
 pub(super) fn async_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -20,7 +37,7 @@ pub(super) fn async_enabled() -> bool {
 }
 
 struct ReturnEvent {
-    epoch: u32,
+    token: u32,
     device: i32,
     event: usize,
     set_device: unsafe extern "C" fn(i32) -> i32,
@@ -28,15 +45,17 @@ struct ReturnEvent {
     destroy: unsafe extern "C" fn(usize) -> i32,
 }
 
-static RETURN_EVENTS: Mutex<[Option<ReturnEvent>; RETURN_SLOTS]> = Mutex::new([const { None }; RETURN_SLOTS]);
+static RETURN_EVENTS: Mutex<Vec<ReturnEvent>> = Mutex::new(Vec::new());
 const HIP_EVENT_SYSTEM_RELEASE: u32 = 0x8000_0002; // HIP 7.2.4 ReleaseToSystem | DisableTiming
 const HIP_ERROR_NOT_READY: i32 = 600;
 
 impl ReturnEvent {
-    unsafe fn record(epoch: u32, device: i32) -> Answer {
+    unsafe fn record(token: u32, device: i32) -> Answer {
         let mut pending = RETURN_EVENTS.lock().map_err(|_| FAILED)?;
-        let slot = &mut pending[epoch as usize % RETURN_SLOTS];
-        if epoch == 0 || slot.is_some() { return Err(INVALID); }
+        if token == 0 || pending.len() == RETURN_SLOTS || pending.iter().any(|job| job.token==token) {
+            return Err(INVALID);
+        }
+        pending.try_reserve(1).map_err(|_| OOM)?;
         macro_rules! hip_fn {
             ($name:literal) => {
                 std::mem::transmute(crate::unix_wrappers::symbol(concat!($name, "\0").as_bytes())
@@ -45,24 +64,23 @@ impl ReturnEvent {
         }
         let create: unsafe extern "C" fn(*mut usize, u32) -> i32 = hip_fn!("hipEventCreateWithFlags");
         let record: unsafe extern "C" fn(usize, usize) -> i32 = hip_fn!("hipEventRecord");
-        let mut job = Self { epoch, device, event: 0, set_device: hip_fn!("hipSetDevice"),
+        let mut job = Self { token, device, event: 0, set_device: hip_fn!("hipSetDevice"),
             query: hip_fn!("hipEventQuery"), destroy: hip_fn!("hipEventDestroy") };
         if create(&mut job.event, HIP_EVENT_SYSTEM_RELEASE) != 0 || job.event == 0 { return Err(FAILED); }
         if record(job.event, 0) != 0 {
             (job.destroy)(job.event);
             return Err(FAILED);
         }
-        *slot = Some(job);
+        pending.push(job);
         Ok(())
     }
 }
 
-pub(super) unsafe fn wait_return(epoch: u32) -> Answer {
+pub(super) unsafe fn wait_return(token: u32) -> Answer {
     let job = {
         let mut pending = RETURN_EVENTS.lock().map_err(|_| FAILED)?;
-        let slot = &mut pending[epoch as usize % RETURN_SLOTS];
-        if slot.as_ref().map(|job| job.epoch) != Some(epoch) { return Err(INVALID); }
-        slot.take().ok_or(INVALID)?
+        let slot = pending.iter().position(|job| job.token==token).ok_or(INVALID)?;
+        pending.swap_remove(slot)
     };
     let deadline = Instant::now() + Duration::from_millis(250);
     let status = (job.set_device)(job.device);
@@ -250,8 +268,11 @@ pub(super) struct Alias {
     hip: Hip,
     imported: usize,
     mapped: u64,
-    offset: u32,
+    pub(super) offset: u32,
     pci: u32,
+    bytes: usize,
+    extent: u64,
+    read_write: bool,
     compared: bool,
     used: bool,
     binding: Option<Binding>,
@@ -263,22 +284,23 @@ pub(super) struct Alias {
 struct Output { offset: u32, imported: usize, mapped: u64 }
 
 impl Alias {
-    unsafe fn import(fd: OwnedFd, offset: u32, pci: u32, log: &ImportLog) -> Result<Self, i32> {
+    unsafe fn import(fd: OwnedFd, offset: u32, pci: u32, bytes: usize, extent: u64, read_write: bool,
+        log: &ImportLog) -> Result<Self, i32> {
         let hip = log.result("payload.resolve", Hip::load(log))?;
         log.result("device.verify", hip.verify_device(pci, Some(log)))?;
         let mut readback = Vec::new();
-        log.result("payload.readback", readback.try_reserve_exact(BYTES).map_err(|_| OOM))?;
-        readback.resize(BYTES, 0);
-        let (imported, mapped) = hip.import_external(fd.as_raw_fd(), EXTENT, "payload", log)?;
+        log.result("payload.readback", readback.try_reserve_exact(bytes).map_err(|_| OOM))?;
+        readback.resize(bytes, 0);
+        let (imported, mapped) = hip.import_external(fd.as_raw_fd(), extent, "payload", log)?;
         Ok(Self {
-            hip, imported, mapped, offset, pci, compared: false, used: false,
+            hip, imported, mapped, offset, pci, bytes, extent, read_write, compared: false, used: false,
             binding: None, readback, gate: None, output: None,
         })
     }
 
     unsafe fn compare(&mut self, reference: u32) -> Answer {
         if self.compared || self.binding.is_some() || reference == 0
-            || reference.checked_add(BYTES as u32).is_none()
+            || reference.checked_add(self.bytes as u32).is_none()
         {
             return Err(INVALID);
         }
@@ -287,12 +309,12 @@ impl Alias {
             Some(gate) => gate.comparison_address()?,
             None => self.mapped,
         };
-        if (self.hip.read)(self.readback.as_mut_ptr(), source, BYTES, 2) != 0 {
+        if (self.hip.read)(self.readback.as_mut_ptr(), source, self.bytes, 2) != 0 {
             return Err(FAILED);
         }
         // The saved relay rows and the copied GPU input use identical packed
         // four-byte pixels. Compare every channel and every pixel.
-        if std::slice::from_raw_parts(ptr::<u8>(reference), BYTES) != self.readback.as_slice() {
+        if std::slice::from_raw_parts(ptr::<u8>(reference), self.bytes) != self.readback.as_slice() {
             return Err(FAILED);
         }
         if let Some(gate) = &mut self.gate {
@@ -305,13 +327,21 @@ impl Alias {
     }
 
     pub(super) fn note_gated_binding(&mut self, offset: u32, pitch: u32, row: usize, span: usize) -> Answer {
-        if offset == self.offset {
+        if !self.read_write && offset == self.offset {
             if let Some(gate) = self.gate.as_mut().filter(|gate| gate.active()) {
                 if pitch != PITCH || row != PITCH as usize || span != BYTES { return Err(UNSUPPORTED); }
                 return gate.bind();
             }
         }
         Ok(())
+    }
+
+    pub(super) fn uses_default_stream(&self) -> bool {
+        self.read_write && self.gate.as_ref().is_some_and(|gate| gate.active())
+    }
+
+    pub(super) fn requires_bokeh_launch(&self) -> bool {
+        !self.read_write && self.gate.as_ref().is_some_and(|gate| gate.active())
     }
 
     pub(super) unsafe fn enqueue_gate(&mut self, stream: usize) -> Answer {
@@ -392,16 +422,20 @@ impl State {
     pub(super) unsafe fn import_bokeh_output(&mut self, args: &[u32; 16]) -> Answer {
         let fd = i32::try_from(args[0]).ok().filter(|fd| *fd >= 3).ok_or(INVALID)?;
         let fd = OwnedFd::from_raw_fd(fd);
-        if !async_enabled() || args[1] == args[2] { return Err(UNSUPPORTED); }
+        if !async_enabled() { return Err(UNSUPPORTED); }
         self.prepare()?;
         self.current_context()?;
-        self.translate(args[2], BYTES as u32)?;
-        let alias = self.context_mut().bokeh.as_mut().filter(|alias| alias.offset==args[1] && alias.pci==args[3])
+        let alias = self.context().bokeh.iter().find(|alias| alias.offset==args[1] && alias.pci==args[3])
             .ok_or(INVALID_HANDLE)?;
-        if alias.gate.is_none() || alias.output.is_some() { return Err(INVALID); }
+        let bytes = alias.bytes as u32;
+        if alias.read_write != (args[1] == args[2]) || alias.gate.is_none() || alias.output.is_some() {
+            return Err(INVALID);
+        }
+        self.translate(args[2], bytes)?;
+        let alias = self.context_mut().bokeh.iter_mut().find(|alias| alias.offset==args[1]).ok_or(INVALID_HANDLE)?;
         let log = ImportLog::open();
         alias.hip.verify_device(alias.pci, Some(&log))?;
-        let (imported, mapped) = alias.hip.import_external(fd.as_raw_fd(), EXTENT, "output", &log)?;
+        let (imported, mapped) = alias.hip.import_external(fd.as_raw_fd(), alias.extent, "output", &log)?;
         alias.output = Some(Output { offset: args[2], imported, mapped });
         Ok(())
     }
@@ -430,16 +464,25 @@ impl State {
         log.result("context.prepare", self.prepare())?;
         log.result("context.current", self.current_context())?;
         let offset = args[1];
-        let destination = log.result("context.translate", self.translate(offset, BYTES as u32))?;
-        // One resource and one CUDA context in this experiment.
-        if self.contexts.iter().any(|context| context.bokeh.is_some()) {
+        let read_write = args[4] != 0;
+        let (bytes, extent) = log.result("layout", share_bytes(args[4]))?;
+        if read_write && op != C32_BOKEH_IMPORT_GATE { return Err(UNSUPPORTED); }
+        let destination = log.result("context.translate", self.translate(offset, bytes as u32))?;
+        if !async_enabled() && self.contexts.iter().any(|context| !context.bokeh.is_empty()) {
+            return Err(UNSUPPORTED);
+        }
+        let aliases = &mut self.context_mut().bokeh;
+        if aliases.len() >= if async_enabled() { 3 } else { 1 } ||
+            aliases.iter().any(|alias| alias.offset == offset || !read_write && !alias.read_write) {
             log.record("context.resource_exists", UNSUPPORTED, format_args!(""));
             return Err(UNSUPPORTED);
         }
+        aliases.try_reserve(1).map_err(|_| OOM)?;
         let payload = log.result("arguments.payload_fd", payload.ok_or(INVALID))?;
-        let mut alias = log.result("payload.import", Alias::import(payload, offset, args[2], &log))?;
+        let mut alias = log.result("payload.import",
+            Alias::import(payload, offset, args[2], bytes, extent, read_write, &log))?;
         if let Some(fd) = flag {
-            match log.result("flag.import", Gate::import(&fd, destination, alias.hip, &log)) {
+            match log.result("flag.import", Gate::import(&fd, destination, alias.hip, bytes, read_write, &log)) {
                 Ok(gate) => alias.gate = Some(gate),
                 Err(error) => {
                     let _ = alias.close();
@@ -447,29 +490,36 @@ impl State {
                 }
             }
         }
-        self.context_mut().bokeh = Some(alias);
+        self.context_mut().bokeh.push(alias);
         log.record("ready", 0, format_args!(""));
         Ok(())
     }
 
     pub(super) unsafe fn bokeh_operation(&mut self, op: u32, args: &[u32; 16]) -> Answer {
         let shared_output = op == C32_BOKEH_RETURN && args[3] != 0;
-        let output_source = if shared_output { self.translate(args[3], BYTES as u32)? } else { 0 };
-        let context = self.context_mut();
-        let alias = context.bokeh.as_mut().filter(|alias| alias.offset == args[0])
+        let index = self.context().bokeh.iter().position(|alias| alias.offset == args[0])
             .ok_or(INVALID_HANDLE)?;
+        let bytes = self.context().bokeh[index].bytes as u32;
+        let output_source = if shared_output { self.translate(args[3], bytes)? } else { 0 };
+        let context = self.context_mut();
+        let alias = &mut context.bokeh[index];
         match op {
             C32_BOKEH_ARM => {
                 alias.hip.verify_device(alias.pci, None)?;
-                alias.gate.as_mut().ok_or(INVALID)?.arm(args[1])
+                let gate = alias.gate.as_mut().ok_or(INVALID)?;
+                gate.arm(args[1])?;
+                if alias.read_write {
+                    // The game accesses these read/write mappings through legacy stream 0.
+                    // Enqueue before returning the mapped pointer to the caller.
+                    gate.bind()?;
+                    gate.enqueue(alias.mapped, 0)?;
+                    gate.submitted();
+                }
+                Ok(())
             }
             C32_BOKEH_COMPARE => alias.compare(args[1]),
             C32_BOKEH_RETURN if args[1] != 0 => {
-                static WITHOUT_ORACLE: OnceLock<bool> = OnceLock::new();
-                let skip_comparison = args[2] != 0 && *WITHOUT_ORACLE.get_or_init(||
-                    [("SteamAppId", "8190"), ("ZLUDA_WINE_BOKEH_FLAG", "1"),
-                        ("ZLUDA_WINE_BOKEH_RETURN", "1"), ("ZLUDA_WINE_BOKEH_ORACLE", "0")]
-                        .iter().all(|&(key, value)| std::env::var_os(key).is_some_and(|v| v == value)));
+                let skip_comparison = args[2] != 0 && without_oracle();
                 let used = if shared_output {
                     if !async_enabled() || args[2] == 0 { return Err(INVALID); }
                     let output = alias.output.as_ref().filter(|output| output.offset == args[3]).ok_or(INVALID_HANDLE)?;
@@ -482,14 +532,14 @@ impl State {
                     if !used || alias.gate.is_none() { return Err(INVALID); }
                     let mut device = -1;
                     if (alias.hip.get_device)(&mut device) != 0 || device < 0 { return Err(FAILED); }
-                    ReturnEvent::record(args[2], device)?;
+                    ReturnEvent::record(if args[4] == 0 { args[2] } else { args[4] }, device)?;
                 }
                 write32(args[1], u32::from(used));
                 Ok(())
             }
             C32_BOKEH_CLOSE => {
                 alias.close()?;
-                context.bokeh = None;
+                context.bokeh.swap_remove(index);
                 Ok(())
             }
             _ => Err(INVALID),

@@ -186,22 +186,22 @@ impl State {
         for (i, global) in self.handles[module].globals.iter().enumerate() {
             params[nargs + 1 + i] = address(&global.offset) as usize;
         }
-        let gated = self.context().bokeh.as_ref()
-            .and_then(|alias| alias.gate.as_ref()).is_some_and(|gate| gate.active());
-        if gated {
-            if nargs != 5 || dimensions != [20, 50, 1, 32, 8, 1, 0]
-            {
+        if stream != 0 && self.context().bokeh.iter().any(|alias| alias.uses_default_stream()) {
+            return Err(UNSUPPORTED);
+        }
+        let gated = self.context().bokeh.iter().position(|alias| alias.requires_bokeh_launch());
+        if let Some(index) = gated {
+            if nargs != 5 || dimensions != [20, 50, 1, 32, 8, 1, 0] {
                 return Err(UNSUPPORTED);
             }
-            self.context_mut().bokeh.as_mut().ok_or(INVALID)?.enqueue_gate(stream)?;
+            self.context_mut().bokeh[index].enqueue_gate(stream)?;
         }
         native("cuLaunchKernel", &[self.handles[h].native as u64,
             dimensions[0] as u64, dimensions[1] as u64, dimensions[2] as u64,
             dimensions[3] as u64, dimensions[4] as u64, dimensions[5] as u64,
             dimensions[6] as u64, stream as u64, params.as_mut_ptr() as usize as u64, 0])?;
-        if gated {
-            self.context_mut().bokeh.as_mut().and_then(|alias| alias.gate.as_mut())
-                .ok_or(INVALID)?.submitted();
+        if let Some(index) = gated {
+            self.context_mut().bokeh[index].gate.as_mut().ok_or(INVALID)?.submitted();
         }
         Ok(())
     }

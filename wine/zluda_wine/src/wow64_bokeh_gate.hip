@@ -2,7 +2,8 @@
 // One workgroup. Preserve the last valid CUDA input if the marker times out.
 extern "C" __global__ void copy_bokeh_after_epoch(
     unsigned int* flag, unsigned int epoch, unsigned long long max_ticks,
-    const unsigned int* source, unsigned int* destination, unsigned int* completed) {
+    const unsigned int* source, unsigned int* destination, unsigned int* completed,
+    unsigned int words, unsigned int* snapshot) {
     __shared__ unsigned int ready;
     const unsigned int thread = threadIdx.x;
 
@@ -24,8 +25,12 @@ extern "C" __global__ void copy_bokeh_after_epoch(
     if (!ready)
         return;
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
-    for (unsigned int pixel = thread; pixel < 640u * 400u; pixel += blockDim.x)
-        destination[pixel] = source[pixel];
+    for (unsigned int pixel = thread; pixel < words; pixel += blockDim.x) {
+        const unsigned int word = source[pixel];
+        destination[pixel] = word;
+        if (snapshot)
+            snapshot[pixel] = word;
+    }
     __syncthreads();
     if (thread == 0)
         *completed = epoch;
@@ -35,10 +40,10 @@ extern "C" __global__ void copy_bokeh_after_epoch(
 // bounded input wait expired, keep the previous complete shared output.
 extern "C" __global__ void publish_bokeh_epoch(
     const unsigned int* completed, unsigned int epoch,
-    const unsigned int* source, unsigned int* shared_output) {
+    const unsigned int* source, unsigned int* shared_output, unsigned int words) {
     if (*completed != epoch)
         return;
     const unsigned int pixel = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pixel < 640u * 400u)
+    if (pixel < words)
         shared_output[pixel] = source[pixel];
 }
