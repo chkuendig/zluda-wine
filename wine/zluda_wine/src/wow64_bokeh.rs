@@ -24,7 +24,7 @@ impl ImportLog {
     pub(super) fn enabled(&self) -> bool { self.0.is_some() }
 
     pub(super) fn record(&self, stage: &str, status: i32, fields: fmt::Arguments<'_>) {
-        if let Some(mut file) = &self.0 {
+        if let Some(mut file) = self.0.as_ref() {
             let row = format!("BOKEH_IMPORT stage={stage} status={status} {fields}\n");
             let _ = file.write_all(row.as_bytes());
         }
