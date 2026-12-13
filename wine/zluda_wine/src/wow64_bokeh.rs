@@ -317,9 +317,9 @@ impl Alias {
         }
     }
 
-    unsafe fn return_to_producer(&mut self) -> Result<bool, i32> {
+    unsafe fn return_to_producer(&mut self, require_comparison: bool) -> Result<bool, i32> {
         if let Some(gate) = &mut self.gate {
-            gate.finish()?;
+            gate.finish(require_comparison)?;
             return Ok(true);
         }
         if !self.compared { return Err(INVALID); }
@@ -412,7 +412,12 @@ impl State {
             }
             C32_BOKEH_COMPARE => alias.compare(args[1]),
             C32_BOKEH_RETURN if args[1] != 0 => {
-                let used = alias.return_to_producer()?;
+                static WITHOUT_ORACLE: OnceLock<bool> = OnceLock::new();
+                let skip_comparison = args[2] != 0 && *WITHOUT_ORACLE.get_or_init(||
+                    [("SteamAppId", "8190"), ("ZLUDA_WINE_BOKEH_FLAG", "1"),
+                        ("ZLUDA_WINE_BOKEH_RETURN", "1"), ("ZLUDA_WINE_BOKEH_ORACLE", "0")]
+                        .iter().all(|&(key, value)| std::env::var_os(key).is_some_and(|v| v == value)));
+                let used = alias.return_to_producer(!skip_comparison)?;
                 if args[2] != 0 {
                     if !used || alias.gate.is_none() { return Err(INVALID); }
                     let mut device = -1;

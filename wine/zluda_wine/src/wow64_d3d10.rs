@@ -101,11 +101,8 @@ pub(super) mod com {
             _ => Err(UNKNOWN),
         }
     }
-    pub unsafe fn check_bokeh_return(object: usize, epoch: u32) -> Answer {
-        match invoke!(object,4,(u32)->i32,epoch) {
-            0 => Ok(()),
-            _ => Err(UNKNOWN),
-        }
+    pub unsafe fn check_bokeh_return(object: usize, epoch: u32) -> i32 {
+        invoke!(object,4,(u32)->i32,epoch)
     }
     const _:()={assert!(std::mem::size_of::<Guid>()==16);assert!(std::mem::size_of::<Texture>()==44);
         assert!(std::mem::size_of::<Buffer>()==24);assert!(std::mem::size_of::<Mapped>()==12);};
@@ -260,9 +257,12 @@ unsafe fn guarded<T>(r:&Resource,f:impl FnOnce()->T)->T{
     com::enter(r.multithread.0);let _exit=Exit(r.multithread.0);f()
 }
 unsafe fn wait(r:&Resource,t:timing::Leg)->Answer{
-    let start=now_us();let mut polls=PollStats::default();let result=drain(r,t.on,&mut polls);
+    wait_for_query(r, t, None)
+}
+unsafe fn wait_for_query(r:&Resource,t:timing::Leg, receipt: Option<OracleStep>)->Answer{
+    let start=now_us();let mut polls=PollStats::default();let result=drain(r,t.on,&mut polls,receipt);
     t.phase_with_polls(if t.unmap{"publish_wait"}else{"gpu_wait"},start,Some(polls));result}
-unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats)->Answer {
+unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats, receipt: Option<OracleStep>)->Answer {
     let query_start = guarded(r, || {
         let start = now_us();
         com::end(r.context.0,r.ready.0);
@@ -274,10 +274,12 @@ unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats)->Answer {
     loop {
         let hr = guarded(r, || com::data(r.context.0,r.ready.0));
         if hr == 0 {
+            if let Some(step) = receipt { step.record(hr, 0); }
             return Ok(());
         }
         let elapsed_ms = GetTickCount64().wrapping_sub(start);
         if hr != 1 || elapsed_ms >= 30000 {
+            if let Some(step) = receipt { step.record(hr, u32::from(hr == 1)); }
             return Err(UNKNOWN);
         }
         // Use the coarse clock as a backstop if QPC stalls. Once the budget
@@ -292,16 +294,33 @@ unsafe fn drain(r:&Resource,on:bool,polls:&mut PollStats)->Answer {
     }
 }
 unsafe fn stage_rows(r:&mut Resource,input:bool,t:timing::Leg)->Answer{
+    stage_rows_recorded(r,input,t,None)
+}
+unsafe fn stage_rows_recorded(r:&mut Resource,input:bool,t:timing::Leg, oracle_epoch:Option<u32>)->Answer{
     let mut mapped=com::Mapped::default();let start=GetTickCount64();let map_start=now_us();let mut polls=PollStats::default();
+    let resource = r.index;
+    let record = |name, status, detail| {
+        if let Some(epoch) = oracle_epoch { OracleStep { resource, epoch, name }.record(status,detail); }
+    };
     loop{let hr=guarded(r,||com::map(r.context.0,r.staging.0,input,&mut mapped));
-        if hr as u32!=0x887a000a{if hr<0{return Err(UNKNOWN);}break;}
-        if GetTickCount64().wrapping_sub(start)>=30000{return Err(UNKNOWN);}polls.pending(t.on);
+        if hr as u32!=0x887a000a{
+            record("d3d10_bokeh_output_map", hr, u32::from(input));
+            if hr<0{return Err(UNKNOWN);}break;
+        }
+        if GetTickCount64().wrapping_sub(start)>=30000{
+            record("d3d10_bokeh_output_map_timeout", hr, u32::from(input));
+            return Err(UNKNOWN);
+        }polls.pending(t.on);
     }
     t.phase_with_polls("stage_map",map_start,Some(polls));
     let copy_start=now_us();
     let copy=r.layout.copy(mapped.data,mapped.row as usize,&mut r.host,input);
+    record("d3d10_bokeh_output_row_copy", copy.as_ref().err().copied().unwrap_or(0), u32::from(input));
     t.phase("row_copy",copy_start);
-    guarded(r,||com::unmap(r.context.0,r.staging.0));copy
+    guarded(r,||com::unmap(r.context.0,r.staging.0));
+    // D3D Unmap has no return value. This receipt means it was issued.
+    record("d3d10_bokeh_output_unmap_issued", 0, u32::from(input));
+    copy
 }
 unsafe fn transfer(r:&mut Resource,input:bool,t:timing::Leg)->Answer{
     stage_rows(r, input, t)?;
@@ -401,6 +420,12 @@ fn bokeh_timeline_enabled() -> bool {
     bokeh_flag_enabled() && std::env::var_os("ZLUDA_WINE_BOKEH_RETURN").is_some_and(|value| value == "1")
 }
 
+fn bokeh_timeline_without_oracle() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| bokeh_timeline_enabled()
+        && std::env::var_os("ZLUDA_WINE_BOKEH_ORACLE").is_some_and(|value| value == "0"))
+}
+
 unsafe extern "system" fn complete_bokeh_return(epoch: u32) -> i32 {
     let status = traced("d3d10_bokeh_return_event", &[epoch], || call(C32_BOKEH_WAIT_RETURN, &[epoch]));
     if status == 0 { 0 } else { 0x80004005_u32 as i32 }
@@ -422,7 +447,7 @@ unsafe fn bokeh_flag_map(r: &mut Resource) -> Answer {
     guarded(r, || {
         // Retain a same-generation legacy input for the correctness oracle.
         // It is mapped only after the existing return fence.
-        com::copy(r.context.0, r.staging.0, r.source.0);
+        if !bokeh_timeline_without_oracle() { com::copy(r.context.0, r.staging.0, r.source.0); }
         com::copy(r.context.0, stage.texture.0, r.source.0);
         com::transfer_bokeh_flag(stage.interop.0, true, epoch)
     })?;
@@ -493,11 +518,21 @@ unsafe fn bokeh_return(r: &mut Resource) -> Answer {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct OracleStep { resource:u32, epoch:u32, name:&'static str }
+
+impl OracleStep {
+    unsafe fn record(self, status:i32, detail:u32) {
+        traced(self.name, &[self.resource, self.epoch, detail], || status);
+    }
+}
+
 // The timeline experiment keeps the legacy staging output as the reference.
 // A queued D3D query checks the actual Vulkan-side return before publication.
 // The subsequent readback verifies that the same bytes reached the texture.
 unsafe fn bokeh_output_oracle(r: &mut Resource, t: timing::Leg) -> Answer<bool> {
-    if !bokeh_timeline_enabled() || r.flags != 0 || !r.layout.texture || r.layout.width != 640 ||
+    if !bokeh_timeline_enabled() || bokeh_timeline_without_oracle() ||
+       r.flags != 0 || !r.layout.texture || r.layout.width != 640 ||
        r.layout.height != 400 || r.layout.pitch != 2560 || r.layout.bytes != 1024000 {
         return Ok(false);
     }
@@ -509,19 +544,33 @@ unsafe fn bokeh_output_oracle(r: &mut Resource, t: timing::Leg) -> Answer<bool> 
     let stage = before.bokeh.as_mut().ok_or(UNKNOWN)?;
     let timeline = stage.return_interop.as_ref().ok_or(UNKNOWN)?;
     let epoch = stage.epoch;
-    if before.bokeh_active || stage.output_epoch >= epoch || stage.checked_epoch != epoch { return Err(UNKNOWN); }
-    wait(r,t)?;
-    com::check_bokeh_return(timeline.0, epoch)?;
-    cuda(C32_DTOH,&[pointer(r.host.as_mut_ptr()),r.device,r.layout.bytes])?;
-    transfer(r,false,t)?;
+    let resource = r.index;
+    let step = |name| OracleStep { resource, epoch, name };
+    if before.bokeh_active || stage.output_epoch >= epoch || stage.checked_epoch != epoch {
+        step("d3d10_bokeh_output_precondition").record(UNKNOWN, stage.checked_epoch);
+        return Err(UNKNOWN);
+    }
+    wait_for_query(r,t,Some(step("d3d10_bokeh_output_query_before")))?;
+    let hr = traced("d3d10_bokeh_output_fence", &[r.index,epoch],
+        || com::check_bokeh_return(timeline.0, epoch));
+    if hr != 0 { return Err(UNKNOWN); }
+    let status = traced("d3d10_bokeh_output_dtoh", &[r.index,epoch,r.layout.bytes],
+        || call(C32_DTOH,&[pointer(r.host.as_mut_ptr()),r.device,r.layout.bytes]));
+    if status != 0 { return Err(status); }
+    stage_rows_recorded(r,false,t,Some(epoch))?;
     let mut expected = Vec::new();
-    expected.try_reserve_exact(r.host.len()).map_err(|_| OOM)?;
+    if expected.try_reserve_exact(r.host.len()).is_err() {
+        step("d3d10_bokeh_output_alloc").record(OOM,r.layout.bytes);
+        return Err(OOM);
+    }
     expected.extend_from_slice(&r.host);
     guarded(r,||com::copy(r.context.0,r.source.0,r.staging.0));
-    wait(r,t)?;
+    step("d3d10_bokeh_output_copy_to_texture_issued").record(0,r.layout.bytes);
+    wait_for_query(r,t,Some(step("d3d10_bokeh_output_query_publish")))?;
     guarded(r,||com::copy(r.context.0,r.staging.0,r.source.0));
-    wait(r,t)?;
-    stage_rows(r,true,t)?;
+    step("d3d10_bokeh_output_copy_to_staging_issued").record(0,r.layout.bytes);
+    wait_for_query(r,t,Some(step("d3d10_bokeh_output_query_readback")))?;
+    stage_rows_recorded(r,true,t,Some(epoch))?;
     let equal = r.host == expected;
     let status = traced("d3d10_bokeh_return_output", &[r.index,epoch,r.layout.bytes], || if equal { 0 } else { UNKNOWN });
     if status != 0 { return Err(status); }
@@ -552,7 +601,7 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
         }
         if on{timing::sync(batch,sync_start);}
     }
-    if let Some(marker) = active_marker {
+    if let Some(marker) = active_marker.filter(|_| !bokeh_timeline_without_oracle()) {
         if let Err(error) = bokeh_flag_compare(&mut *marker) {
             (*marker).poisoned = true;
             for &p in &found { (*p).poisoned = true; }

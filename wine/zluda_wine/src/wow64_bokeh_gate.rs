@@ -273,8 +273,12 @@ impl Gate {
         if let Epoch::Verified(epoch) = self.epoch { self.epoch = Epoch::Compared(epoch); }
     }
 
-    pub(super) fn finish(&mut self) -> Answer {
-        if !matches!(self.epoch, Epoch::Compared(_)) { return Err(INVALID); }
+    pub(super) fn finish(&mut self, require_comparison: bool) -> Answer {
+        match self.epoch {
+            Epoch::Compared(_) => (),
+            Epoch::Verified(_) if !require_comparison => (),
+            _ => return Err(INVALID),
+        }
         self.epoch = Epoch::Idle;
         Ok(())
     }

@@ -69,6 +69,11 @@ pub(super) unsafe fn trace_text(text: &[u8]) -> bool {
 pub(super) unsafe fn traced(name: &str, args: &[u32], body: impl FnOnce() -> i32) -> i32 {
     let handle = *TRACE.get_or_init(|| open_trace());
     if handle == 0 { return body(); }
+    static MINIMAL: OnceLock<bool> = OnceLock::new();
+    if *MINIMAL.get_or_init(|| std::env::var_os("ZLUDA_WINE_BOKEH_MINIMAL_LOG").is_some_and(|v| v == "1"))
+        && !name.starts_with("d3d10_bokeh_")
+        && !matches!(name, "cuD3D10GetDevice" | "cuModuleLoadFatBinary" | "cuLaunchGridAsync")
+    { return body(); }
     let start = now_us();
     let status = body();
     let end = now_us();
