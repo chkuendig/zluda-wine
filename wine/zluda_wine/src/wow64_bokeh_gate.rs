@@ -155,6 +155,7 @@ pub(super) struct Gate {
     completion: u64,
     module: usize,
     kernel: usize,
+    publish_kernel: usize,
     destination: u64,
     max_ticks: u64,
     last_epoch: u32,
@@ -167,7 +168,7 @@ impl Gate {
     ) -> Result<Self, i32> {
         let mut this = Self {
             api: log.result("flag.resolve", Api::resolve(log))?, handle: 0, flag: 0, hip, completion: 0,
-            module: 0, kernel: 0, destination, max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle,
+            module: 0, kernel: 0, publish_kernel: 0, destination, max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle,
         };
         let result = log.result("flag.init", this.init(fd, log));
         if let Err(error) = result {
@@ -191,6 +192,10 @@ impl Gate {
         checked(log, "compiler.hipModuleLoadData", status, format_args!("bytes={}", image.len()))?;
         let status = (self.api.function)(&mut self.kernel, self.module, c"copy_bokeh_after_epoch".as_ptr());
         checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=copy_bokeh_after_epoch"))?;
+        if super::bokeh::async_enabled() {
+            let status = (self.api.function)(&mut self.publish_kernel, self.module, c"publish_bokeh_epoch".as_ptr());
+            checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=publish_bokeh_epoch"))?;
+        }
 
         (self.handle, self.flag) = self.hip.import_external(fd.as_raw_fd(), FLAG_SIZE as u64, "flag", log)?;
         if self.flag % std::mem::align_of::<u32>() as u64 != 0 {
@@ -279,6 +284,19 @@ impl Gate {
             Epoch::Verified(_) if !require_comparison => (),
             _ => return Err(INVALID),
         }
+        self.epoch = Epoch::Idle;
+        Ok(())
+    }
+
+    pub(super) unsafe fn publish(&mut self, epoch: u32, source: u64, output: u64, oracle: bool) -> Answer {
+        let expected = if oracle { Epoch::Compared(epoch) } else { Epoch::Launched(epoch) };
+        if self.publish_kernel == 0 || self.epoch != expected {
+            return Err(INVALID);
+        }
+        let args = [self.completion, u64::from(epoch), source, output];
+        let mut pointers = args.each_ref().map(|arg| std::ptr::from_ref(arg).cast_mut().cast::<c_void>());
+        check((self.api.launch)(self.publish_kernel, 1000, 1, 1, 256, 1, 1, 0, 0,
+            pointers.as_mut_ptr(), std::ptr::null_mut()))?;
         self.epoch = Epoch::Idle;
         Ok(())
     }

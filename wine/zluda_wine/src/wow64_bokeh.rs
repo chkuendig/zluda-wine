@@ -10,6 +10,14 @@ const BYTES: usize = 640 * 400 * 4;
 const PITCH: u32 = 640 * 4;
 const EXTENT: u64 = 1 << 20;
 const FAILED: i32 = 999;
+const RETURN_SLOTS: usize = 8;
+
+pub(super) fn async_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| [("SteamAppId", "8190"), ("ZLUDA_WINE_BOKEH_SHARE", "1"),
+        ("ZLUDA_WINE_BOKEH_FLAG", "1"), ("ZLUDA_WINE_BOKEH_RETURN", "1"), ("ZLUDA_WINE_BOKEH_ASYNC", "1")]
+        .iter().all(|&(key, value)| std::env::var_os(key).is_some_and(|actual| actual == value)))
+}
 
 struct ReturnEvent {
     epoch: u32,
@@ -20,14 +28,15 @@ struct ReturnEvent {
     destroy: unsafe extern "C" fn(usize) -> i32,
 }
 
-static RETURN_EVENT: Mutex<Option<ReturnEvent>> = Mutex::new(None);
+static RETURN_EVENTS: Mutex<[Option<ReturnEvent>; RETURN_SLOTS]> = Mutex::new([const { None }; RETURN_SLOTS]);
 const HIP_EVENT_SYSTEM_RELEASE: u32 = 0x8000_0002; // HIP 7.2.4 ReleaseToSystem | DisableTiming
 const HIP_ERROR_NOT_READY: i32 = 600;
 
 impl ReturnEvent {
     unsafe fn record(epoch: u32, device: i32) -> Answer {
-        let mut pending = RETURN_EVENT.lock().map_err(|_| FAILED)?;
-        if epoch == 0 || pending.is_some() { return Err(INVALID); }
+        let mut pending = RETURN_EVENTS.lock().map_err(|_| FAILED)?;
+        let slot = &mut pending[epoch as usize % RETURN_SLOTS];
+        if epoch == 0 || slot.is_some() { return Err(INVALID); }
         macro_rules! hip_fn {
             ($name:literal) => {
                 std::mem::transmute(crate::unix_wrappers::symbol(concat!($name, "\0").as_bytes())
@@ -43,27 +52,40 @@ impl ReturnEvent {
             (job.destroy)(job.event);
             return Err(FAILED);
         }
-        *pending = Some(job);
+        *slot = Some(job);
         Ok(())
     }
 }
 
 pub(super) unsafe fn wait_return(epoch: u32) -> Answer {
     let job = {
-        let mut pending = RETURN_EVENT.lock().map_err(|_| FAILED)?;
-        if pending.as_ref().map(|job| job.epoch) != Some(epoch) { return Err(INVALID); }
-        pending.take().ok_or(INVALID)?
+        let mut pending = RETURN_EVENTS.lock().map_err(|_| FAILED)?;
+        let slot = &mut pending[epoch as usize % RETURN_SLOTS];
+        if slot.as_ref().map(|job| job.epoch) != Some(epoch) { return Err(INVALID); }
+        slot.take().ok_or(INVALID)?
     };
     let deadline = Instant::now() + Duration::from_millis(250);
     let status = (job.set_device)(job.device);
-    if status != 0 { return Err(FAILED); }
-    let result = loop {
+    if status != 0 {
+        (job.destroy)(job.event);
+        return Err(FAILED);
+    }
+    let mut result = loop {
         let status = (job.query)(job.event);
         if status != HIP_ERROR_NOT_READY || Instant::now() >= deadline { break status; }
         std::thread::sleep(Duration::from_micros(50));
     };
+    if result == HIP_ERROR_NOT_READY && async_enabled() {
+        // Exceptional recovery runs on the return worker only. Never signal
+        // Vulkan until HIP has confirmed the shared memory is idle.
+        let wait: unsafe extern "C" fn(usize) -> i32 = std::mem::transmute(
+            crate::unix_wrappers::symbol(b"hipEventSynchronize\0").map_err(|_| FAILED)?);
+        result = wait(job.event);
+    }
     let destroyed = (job.destroy)(job.event);
-    if result == 0 && destroyed == 0 { Ok(()) } else { Err(FAILED) }
+    // A completed event authorizes the Vulkan handoff even if HIP refuses to
+    // destroy the event. Cleanup cannot revoke the observed memory ordering.
+    if result == 0 && (destroyed == 0 || async_enabled()) { Ok(()) } else { Err(FAILED) }
 }
 
 pub(super) struct ImportLog(Option<File>);
@@ -235,7 +257,10 @@ pub(super) struct Alias {
     binding: Option<Binding>,
     readback: Vec<u8>,
     pub(super) gate: Option<Gate>,
+    output: Option<Output>,
 }
+
+struct Output { offset: u32, imported: usize, mapped: u64 }
 
 impl Alias {
     unsafe fn import(fd: OwnedFd, offset: u32, pci: u32, log: &ImportLog) -> Result<Self, i32> {
@@ -247,7 +272,7 @@ impl Alias {
         let (imported, mapped) = hip.import_external(fd.as_raw_fd(), EXTENT, "payload", log)?;
         Ok(Self {
             hip, imported, mapped, offset, pci, compared: false, used: false,
-            binding: None, readback, gate: None,
+            binding: None, readback, gate: None, output: None,
         })
     }
 
@@ -339,6 +364,15 @@ impl Alias {
             return Err(FAILED);
         }
         self.hip.verify_device(self.pci, None)?;
+        if let Some(output) = &mut self.output {
+            native("cuCtxSynchronize", &[])?;
+            if output.mapped != 0 {
+                if (self.hip.free)(output.mapped) != 0 { return Err(FAILED); }
+                output.mapped = 0;
+            }
+            if (self.hip.destroy)(output.imported) != 0 { return Err(FAILED); }
+            self.output = None;
+        }
         if let Some(gate) = &mut self.gate { gate.close()?; }
         if self.mapped != 0 {
             if (self.hip.free)(self.mapped) != 0 {
@@ -355,6 +389,23 @@ impl Alias {
 }
 
 impl State {
+    pub(super) unsafe fn import_bokeh_output(&mut self, args: &[u32; 16]) -> Answer {
+        let fd = i32::try_from(args[0]).ok().filter(|fd| *fd >= 3).ok_or(INVALID)?;
+        let fd = OwnedFd::from_raw_fd(fd);
+        if !async_enabled() || args[1] == args[2] { return Err(UNSUPPORTED); }
+        self.prepare()?;
+        self.current_context()?;
+        self.translate(args[2], BYTES as u32)?;
+        let alias = self.context_mut().bokeh.as_mut().filter(|alias| alias.offset==args[1] && alias.pci==args[3])
+            .ok_or(INVALID_HANDLE)?;
+        if alias.gate.is_none() || alias.output.is_some() { return Err(INVALID); }
+        let log = ImportLog::open();
+        alias.hip.verify_device(alias.pci, Some(&log))?;
+        let (imported, mapped) = alias.hip.import_external(fd.as_raw_fd(), EXTENT, "output", &log)?;
+        alias.output = Some(Output { offset: args[2], imported, mapped });
+        Ok(())
+    }
+
     pub(super) unsafe fn import_bokeh(&mut self, op: u32, args: &[u32; 16]) -> Answer {
         if std::env::var_os("ZLUDA_WINE_BOKEH_SHARE").is_none_or(|value| value != "1") ||
             op == C32_BOKEH_IMPORT_GATE && (
@@ -402,6 +453,8 @@ impl State {
     }
 
     pub(super) unsafe fn bokeh_operation(&mut self, op: u32, args: &[u32; 16]) -> Answer {
+        let shared_output = op == C32_BOKEH_RETURN && args[3] != 0;
+        let output_source = if shared_output { self.translate(args[3], BYTES as u32)? } else { 0 };
         let context = self.context_mut();
         let alias = context.bokeh.as_mut().filter(|alias| alias.offset == args[0])
             .ok_or(INVALID_HANDLE)?;
@@ -417,7 +470,14 @@ impl State {
                     [("SteamAppId", "8190"), ("ZLUDA_WINE_BOKEH_FLAG", "1"),
                         ("ZLUDA_WINE_BOKEH_RETURN", "1"), ("ZLUDA_WINE_BOKEH_ORACLE", "0")]
                         .iter().all(|&(key, value)| std::env::var_os(key).is_some_and(|v| v == value)));
-                let used = alias.return_to_producer(!skip_comparison)?;
+                let used = if shared_output {
+                    if !async_enabled() || args[2] == 0 { return Err(INVALID); }
+                    let output = alias.output.as_ref().filter(|output| output.offset == args[3]).ok_or(INVALID_HANDLE)?;
+                    alias.gate.as_mut().ok_or(INVALID)?.publish(args[2], output_source, output.mapped, !skip_comparison)?;
+                    true
+                } else {
+                    alias.return_to_producer(!skip_comparison)?
+                };
                 if args[2] != 0 {
                     if !used || alias.gate.is_none() { return Err(INVALID); }
                     let mut device = -1;

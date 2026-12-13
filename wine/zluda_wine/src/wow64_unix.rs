@@ -224,6 +224,9 @@ impl State {
         if status == 0 { Ok(()) } else { Err(status) }
     }
     unsafe fn dispatch(&mut self, op: u32, a: &[u32; 16]) -> Answer {
+        if op == C32_BOKEH_IMPORT_OUTPUT {
+            return self.import_bokeh_output(a);
+        }
         if matches!(op, C32_BOKEH_IMPORT | C32_BOKEH_IMPORT_GATE) {
             return self.import_bokeh(op, a);
         }

@@ -30,3 +30,15 @@ extern "C" __global__ void copy_bokeh_after_epoch(
     if (thread == 0)
         *completed = epoch;
 }
+
+// Runs behind the original game kernel in its legacy default stream. If the
+// bounded input wait expired, keep the previous complete shared output.
+extern "C" __global__ void publish_bokeh_epoch(
+    const unsigned int* completed, unsigned int epoch,
+    const unsigned int* source, unsigned int* shared_output) {
+    if (*completed != epoch)
+        return;
+    const unsigned int pixel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pixel < 640u * 400u)
+        shared_output[pixel] = source[pixel];
+}
