@@ -104,13 +104,13 @@ pub(super) mod com {
             layout:vk_layout,format:info[4],width:layout.width,height:layout.height })
     }
 
-    pub unsafe fn vk_transition(device: usize, surface: usize, default_layout: u32, transfer_layout: u32) {
+    pub unsafe fn vk_handoff_layout(device: usize, surface: usize, layout: u32) {
         let color_subresource = [1u32, 0, 1, 0, 1];
-        // Stock DXVK uses its tracked old layout when the two arguments
-        // differ and the old-layout hint is not UNDEFINED.
-        let old_hint = if default_layout == transfer_layout { 1 } else { default_layout };
+        // A distinct, defined hint tells DXVK to normalize its tracked
+        // subresource. Shared images also end the flush in this layout.
+        let old_hint = if layout == 1 { 6 } else { 1 }; // TRANSFER_SRC_OPTIMAL or GENERAL
         invoke!(device,5,(usize,*const u32,u32,u32)->(),surface,
-            color_subresource.as_ptr(),old_hint,transfer_layout);
+            color_subresource.as_ptr(),old_hint,layout);
     }
 
     pub unsafe fn vk_submit(device: usize, submit: impl FnOnce() -> Answer) -> Answer {
@@ -187,8 +187,6 @@ struct NativeVkStage {
     layouts: [u32; 2],
     separate_output: bool,
 }
-const VK_TRANSFER_SOURCE: u32 = 6;
-const VK_TRANSFER_DESTINATION: u32 = 7;
 struct Resource {identity:com::Owned,source:com::Owned,staging:com::Owned,context:com::Owned,
     multithread:com::Owned,ready:com::Owned,ctx:u32,layout:Layout,allocation:u32,device:u32,index:u32,
     host:Vec<u8>,flags:u32,mapped:bool,poisoned:bool,
@@ -536,6 +534,15 @@ unsafe fn prepare_native_vk(input: &mut Resource, read_write: bool) -> Answer {
     })?;
     let mut pci = 0;
     cuda(C32_NATIVE_VK_PAIR, &[input.device, NATIVE_VK_PREPARE, pointer(&request), pointer(&mut pci)])?;
+    if trace_open() {
+        let incoming = com::texture_desc(input.source.0);
+        let outgoing = com::texture_desc(source.0);
+        let _ = trace_text(format!(
+            "{} {:x} d3d10_native_surface i={} output={} input_misc={:#x} output_misc={:#x} input_layout={} output_layout={}\n",
+            now_us(), GetCurrentThreadId(), input.index, (*output).index, incoming.misc,
+            outgoing.misc, request.images[0].layout, request.images[1].layout,
+        ).as_bytes());
+    }
     traced("d3d10_bokeh_shared_output_import", &[input.index,(*output).index,pci,input.layout.bytes], || 0);
     let shared_output = SharedOutput { texture:None, source, index:(*output).index, offset:(*output).device };
     input.bokeh = Some(BokehStage { texture:com::Owned(0), interop:com::Owned(0), marker:true,
@@ -598,9 +605,9 @@ unsafe fn bokeh_flag_map(r: &mut Resource) -> Answer {
         // It is mapped only after the existing return fence.
         if !bokeh_timeline_without_oracle() { com::copy(r.context.0, r.staging.0, r.source.0); }
         if let Some(native) = &stage.native {
-            com::vk_transition(native.device.0, native.surfaces[0].0, native.layouts[0], VK_TRANSFER_SOURCE);
+            com::vk_handoff_layout(native.device.0, native.surfaces[0].0, native.layouts[0]);
             if epoch == 1 && native.separate_output {
-                com::vk_transition(native.device.0, native.surfaces[1].0, native.layouts[1], VK_TRANSFER_SOURCE);
+                com::vk_handoff_layout(native.device.0, native.surfaces[1].0, native.layouts[1]);
             }
             return com::vk_submit(native.device.0, || cuda(C32_NATIVE_VK_PAIR,
                 &[r.device, NATIVE_VK_RELEASE, epoch]));
@@ -772,7 +779,7 @@ unsafe fn publish_bokeh_output(r: &mut Resource, t: timing::Leg) -> Answer<bool>
         // The Vulkan acquire and copy must precede translated game draws.
         if let Some((device, surface, layout)) = native {
             guarded(r, || {
-                com::vk_transition(device, surface, layout, VK_TRANSFER_DESTINATION);
+                com::vk_handoff_layout(device, surface, layout);
                 com::vk_submit(device, || cuda(C32_NATIVE_VK_PAIR, &[origin, NATIVE_VK_ACQUIRE, epoch]))
             })?;
         } else {

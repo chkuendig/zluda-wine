@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! JC2's Rust-owned staging and submissions on stock DXVK's graphics queue.
-use super::{bokeh::{wait_return_bounded, ImportLog}, bokeh_gate::{PollRecord, RING}, *};
+use super::{bokeh::{wait_native_return, ImportLog}, bokeh_gate::{PollRecord, RING}, *};
 use ash::{vk::{self, Handle}, Device, Instance};
 use std::{
     os::fd::{FromRawFd, OwnedFd},
@@ -28,6 +28,7 @@ extern "C" {
         data: *mut c_void) -> i32;
     fn dlopen(name: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> i32;
 }
 
 unsafe extern "C" fn locate_win32u(info: *const PhdrName, size: usize, out: *mut c_void) -> i32 {
@@ -42,24 +43,46 @@ unsafe extern "C" fn locate_win32u(info: *const PhdrName, size: usize, out: *mut
     0
 }
 
-type WineQuery = unsafe extern "C" fn(u32, *const u32, *mut u64) -> i32;
+type WineQuery = unsafe extern "C" fn(u32, *const u64, *mut u64) -> i32;
 
-unsafe fn wine_query(client: &[u32; 6]) -> Result<[u64; 5], i32> {
-    static QUERY: OnceLock<Option<WineQuery>> = OnceLock::new();
-    let query = QUERY.get_or_init(|| {
+unsafe fn wine_query(client: &[u32; 6], log: &ImportLog) -> Result<[u64; 5], i32> {
+    // Proton loads win32u from its architecture-specific Unix payload.
+    // Keep the module reference only after a compatible ABI has answered.
+    static QUERY: Mutex<Option<WineQuery>> = Mutex::new(None);
+    let mut cached = QUERY.lock().map_err(|_| FAILED)?;
+    let mut module = std::ptr::null_mut();
+    let query = if let Some(query) = *cached {
+        query
+    } else {
         let mut path: Option<CString> = None;
         dl_iterate_phdr(locate_win32u, std::ptr::from_mut(&mut path).cast());
-        // Keep a reference to the already loaded Wine module for this process.
-        let module = dlopen(path?.as_ptr(), 2 | 4); // RTLD_NOW | RTLD_NOLOAD
-        if module.is_null() { return None; }
-        let symbol = dlsym(module, c"__wine_q24_query_native_vulkan".as_ptr());
-        if symbol.is_null() { return None; }
-        Some(std::mem::transmute::<*mut c_void, WineQuery>(symbol))
-    }).ok_or(UNSUPPORTED)?;
+        if let Some(path) = path { module = dlopen(path.as_ptr(), 2 | 4); } // RTLD_NOW | RTLD_NOLOAD
+        if module.is_null() {
+            log.record("native.wine_module_missing", UNSUPPORTED, format_args!(""));
+            return Err(UNSUPPORTED);
+        }
+        let symbol = dlsym(module, c"__wine_get_vulkan_host_handles".as_ptr());
+        if symbol.is_null() {
+            dlclose(module);
+            log.record("native.wine_symbol_missing", UNSUPPORTED, format_args!(""));
+            return Err(UNSUPPORTED);
+        }
+        std::mem::transmute::<*mut c_void, WineQuery>(symbol)
+    };
     let mut native = [0; 5];
-    if query(1, client.as_ptr(), native.as_mut_ptr()) == 0 || native.contains(&0) {
+    let client = client.map(u64::from);
+    let status = query(1, client.as_ptr(), native.as_mut_ptr());
+    if status != 0 || native.contains(&0) {
+        if !module.is_null() { dlclose(module); }
+        let stage = match status {
+            0 => "native.wine_null_host_handle",
+            1 => "native.wine_version_mismatch",
+            _ => "native.wine_unsupported_device",
+        };
+        log.record(stage, UNSUPPORTED, format_args!("abi=1 status={status}"));
         return Err(UNSUPPORTED);
     }
+    *cached = Some(query);
     Ok(native)
 }
 
@@ -78,7 +101,7 @@ struct NativeDevice {
 
 impl NativeDevice {
     unsafe fn load(client: &[u32; 6], log: &ImportLog) -> Result<Self, i32> {
-        let native = log.result("native.wine_query", wine_query(client))?;
+        let native = log.result("native.wine_query", wine_query(client, log))?;
         let static_fn = ash::StaticFn {
             get_instance_proc_addr: std::mem::transmute::<u64, vk::PFN_vkGetInstanceProcAddr>(native[4]),
         };
@@ -188,6 +211,11 @@ struct WorkerState {
     completed: AtomicU32,
 }
 
+fn signal_completed_return(wait: impl FnOnce() -> Answer, signal: impl FnOnce() -> Answer) -> Answer {
+    wait()?;
+    signal()
+}
+
 struct Worker {
     send: Option<mpsc::SyncSender<ReturnJob>>,
     thread: Option<JoinHandle<()>>,
@@ -203,31 +231,32 @@ impl Worker {
         let thread = thread::Builder::new().name("zluda-vk-return".into()).spawn(move || {
             let log = ImportLog::open();
             for job in receive {
-                let hip = unsafe { wait_return_bounded(job.token) };
-                if hip.is_ok() && !shared.failed.load(Ordering::Acquire) {
-                    if let Some(polls) = job.polls {
-                        let [epoch, count, begin, ready, matched] = unsafe { polls.read() };
-                        log.record("native.poll", i32::from(epoch != u64::from(polls.epoch)), format_args!(
-                            "epoch={epoch} token={} polls={count} begin_ticks={begin} ready_ticks={ready} matched={matched}",
-                            job.token));
-                    }
-                    shared.completed.store(job.epoch, Ordering::Release);
-                    let signal = vk::SemaphoreSignalInfo::default().semaphore(returned).value(u64::from(job.epoch));
-                    if unsafe { device.signal_semaphore(&signal) }.is_ok() {
-                        continue;
-                    }
+                let result = signal_completed_return(
+                    || unsafe { wait_native_return(job.token, || {
+                        shared.failed.store(true, Ordering::Release);
+                        log.record("native.return_timeout", FAILED,
+                            format_args!("epoch={} token={}", job.epoch, job.token));
+                    }) },
+                    || {
+                        if let Some(polls) = job.polls {
+                            let [epoch, count, begin, ready, matched] = unsafe { polls.read() };
+                            log.record("native.poll", i32::from(epoch != u64::from(polls.epoch)), format_args!(
+                                "epoch={epoch} token={} polls={count} begin_ticks={begin} ready_ticks={ready} matched={matched}",
+                                job.token));
+                        }
+                        shared.completed.store(job.epoch, Ordering::Release);
+                        let signal = vk::SemaphoreSignalInfo::default().semaphore(returned)
+                            .value(u64::from(job.epoch));
+                        unsafe { device.signal_semaphore(&signal) }.map_err(vk::Result::as_raw)
+                    },
+                );
+                if let Err(status) = result {
+                    shared.failed.store(true, Ordering::Release);
+                    log.record("native.return_failed", status,
+                        format_args!("epoch={} token={} queue_wait_retained=1", job.epoch, job.token));
+                    // A later epoch must never satisfy this epoch's queued wait.
+                    break;
                 }
-                if !shared.failed.swap(true, Ordering::AcqRel) {
-                    // Unblock every potentially queued acquire, including one
-                    // that passed its poison check just before this failure.
-                    let terminal = u64::from(job.epoch) + RING as u64;
-                    let signal = vk::SemaphoreSignalInfo::default().semaphore(returned).value(terminal);
-                    let drain = unsafe { device.signal_semaphore(&signal) };
-                    log.record("native.return_failed", FAILED, format_args!(
-                        "epoch={} token={} hip={hip:?} drain={}", job.epoch, job.token,
-                        drain.err().map_or(0, vk::Result::as_raw)));
-                }
-                // Keep draining bounded HIP events already queued by the PE.
             }
         }).map_err(|_| FAILED)?;
         Ok(Self { send: Some(send), thread: Some(thread), state })
@@ -315,6 +344,7 @@ impl Pair {
     unsafe fn image_copy(&self, command: vk::CommandBuffer, image: VkRelayImage, buffer: vk::Buffer, input: bool) {
         let device = &self.vk.device;
         let image_handle = vk::Image::from_raw(image.image());
+        let handoff_layout = vk::ImageLayout::from_raw(image.layout as i32);
         let (transfer_layout, access) = if input {
             (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_READ)
         } else {
@@ -327,7 +357,7 @@ impl Pair {
         let any_access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
         device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[],
-            &[barrier.old_layout(transfer_layout).new_layout(transfer_layout).src_access_mask(any_access).dst_access_mask(access)]);
+            &[barrier.old_layout(handoff_layout).new_layout(transfer_layout).src_access_mask(any_access).dst_access_mask(access)]);
         let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
             .image_extent(vk::Extent3D { width: image.width, height: image.height, depth: 1 });
@@ -338,7 +368,7 @@ impl Pair {
         }
         device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[],
-            &[barrier.old_layout(transfer_layout).new_layout(transfer_layout).src_access_mask(access).dst_access_mask(any_access)]);
+            &[barrier.old_layout(transfer_layout).new_layout(handoff_layout).src_access_mask(access).dst_access_mask(any_access)]);
     }
 
     fn ownership(&self, buffer: &Buffer, release: bool) -> vk::BufferMemoryBarrier<'static> {
@@ -500,6 +530,53 @@ impl Drop for Pair {
             self.flag.destroy(device);
             self.output.destroy(device);
             self.input.destroy(device);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::bokeh::wait_for_producer;
+    use std::time::Duration;
+
+    // The no-oracle worker runs this path after Vulkan has queued its wait.
+    // Completing the fake producer is deliberately held past the soft limit.
+    #[test]
+    fn delayed_producer_keeps_copy_blocked_through_timeout() {
+        const PENDING: i32 = 600;
+        let (timed_out, timeout_notice) = mpsc::channel();
+        let payload = AtomicU32::new(0);
+        let delivered = AtomicU32::new(0);
+
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| signal_completed_return(
+                || wait_for_producer(
+                    || if payload.load(Ordering::Acquire) == 17 { 0 } else { PENDING },
+                    || timed_out.send(()).unwrap(),
+                    Duration::ZERO, Duration::from_secs(5)),
+                || {
+                    delivered.store(payload.load(Ordering::Acquire), Ordering::Release);
+                    Ok(())
+                },
+            ));
+            timeout_notice.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(delivered.load(Ordering::Acquire), 0);
+            payload.store(17, Ordering::Release);
+            assert_eq!(worker.join().unwrap(), Ok(()));
+        });
+
+        assert_eq!(delivered.load(Ordering::Acquire), 17);
+    }
+
+    #[test]
+    fn expired_or_failed_producer_never_authorizes_a_copy() {
+        for status in [600, 719] {
+            let result = signal_completed_return(
+                || wait_for_producer(|| status, || (), Duration::ZERO, Duration::ZERO),
+                || panic!("failed producer authorized a Vulkan copy"),
+            );
+            assert_eq!(result, Err(status));
         }
     }
 }

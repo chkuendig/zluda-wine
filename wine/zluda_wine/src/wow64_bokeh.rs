@@ -76,20 +76,46 @@ impl ReturnEvent {
     }
 }
 
+fn take_return_event(token: u32) -> Result<ReturnEvent, i32> {
+    let mut pending = RETURN_EVENTS.lock().map_err(|_| FAILED)?;
+    let slot = pending.iter().position(|job| job.token == token).ok_or(INVALID)?;
+    Ok(pending.swap_remove(slot))
+}
+
+pub(super) unsafe fn wait_native_return(token: u32, timed_out: impl FnOnce()) -> Answer {
+    let job = take_return_event(token)?;
+    let status = (job.set_device)(job.device);
+    if status != 0 { return Err(status); }
+    wait_for_producer(|| (job.query)(job.event), timed_out,
+        Duration::from_millis(250), Duration::from_secs(5))?;
+    // Completion authorizes this handoff even if the driver refuses cleanup.
+    (job.destroy)(job.event);
+    Ok(())
+}
+
+pub(super) fn wait_for_producer(
+    mut query: impl FnMut() -> i32, timed_out: impl FnOnce(), soft: Duration, hard: Duration,
+) -> Answer {
+    let start = Instant::now();
+    let mut timed_out = Some(timed_out);
+    loop {
+        match query() {
+            0 => return Ok(()),
+            HIP_ERROR_NOT_READY => {
+                let elapsed = start.elapsed();
+                if elapsed >= soft {
+                    if let Some(announce) = timed_out.take() { announce(); }
+                }
+                if elapsed >= hard { return Err(HIP_ERROR_NOT_READY); }
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            error => return Err(error),
+        }
+    }
+}
+
 pub(super) unsafe fn wait_return(token: u32) -> Answer {
-    wait_return_inner(token, true)
-}
-
-pub(super) unsafe fn wait_return_bounded(token: u32) -> Answer {
-    wait_return_inner(token, false)
-}
-
-unsafe fn wait_return_inner(token: u32, recover: bool) -> Answer {
-    let job = {
-        let mut pending = RETURN_EVENTS.lock().map_err(|_| FAILED)?;
-        let slot = pending.iter().position(|job| job.token==token).ok_or(INVALID)?;
-        pending.swap_remove(slot)
-    };
+    let job = take_return_event(token)?;
     let deadline = Instant::now() + Duration::from_millis(250);
     let status = (job.set_device)(job.device);
     if status != 0 {
@@ -101,7 +127,7 @@ unsafe fn wait_return_inner(token: u32, recover: bool) -> Answer {
         if status != HIP_ERROR_NOT_READY || Instant::now() >= deadline { break status; }
         std::thread::sleep(Duration::from_micros(50));
     };
-    if result == HIP_ERROR_NOT_READY && recover && async_enabled() {
+    if result == HIP_ERROR_NOT_READY && async_enabled() {
         // Exceptional recovery runs on the return worker only. Never signal
         // Vulkan until HIP has confirmed the shared memory is idle.
         let wait: unsafe extern "C" fn(usize) -> i32 = std::mem::transmute(
