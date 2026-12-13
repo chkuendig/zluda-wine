@@ -182,7 +182,11 @@ impl PollStats {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PollRecord { pub(super) address: usize, pub(super) epoch: u32 }
+pub(super) struct PollRecord {
+    pub(super) address: usize,
+    pub(super) epoch: u32,
+    pub(super) count_only: bool,
+}
 
 impl PollRecord {
     // The worker observes HIP's system-release event before reading this slot.
@@ -282,8 +286,9 @@ impl Gate {
         }
         log.result("flag.cuMemAlloc_v2", native("cuMemAlloc_v2", &[mutable(&mut self.completion), 4]))?;
         log.result("flag.cuMemsetD8_v2", native("cuMemsetD8_v2", &[self.completion, 0, 4]))?;
-        if native_vk_enabled() && std::env::var_os("ZLUDA_WINE_D3D10_DEVICE_POLLS")
-            .is_some_and(|value| value == "1")
+        if crate::graphics_relay_protocol::enabled() ||
+            (native_vk_enabled() && std::env::var_os("ZLUDA_WINE_D3D10_DEVICE_POLLS")
+                .is_some_and(|value| value == "1"))
         {
             self.polls = Some(PollStats::allocate(log)?);
         }
@@ -388,6 +393,7 @@ impl Gate {
     pub(super) fn poll_record(&self, epoch: u32) -> Option<PollRecord> {
         self.polls.as_ref().map(|polls| PollRecord {
             address: polls.host + PollStats::offset(epoch), epoch,
+            count_only: crate::graphics_relay_protocol::enabled(),
         })
     }
 

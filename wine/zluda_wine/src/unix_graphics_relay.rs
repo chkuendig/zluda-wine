@@ -3,7 +3,7 @@
 use super::{bokeh::{wait_native_return, Hip, ImportLog, ReturnEvent}, bokeh_gate::Gate, native_vk::Pair, *};
 use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_relay_protocol as relay};
 use std::{
-    collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, Ordering},
+    collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -30,7 +30,14 @@ struct Resource {
 static RESOURCES: Mutex<BTreeMap<u64, Resource>> = Mutex::new(BTreeMap::new());
 static NEXT_RESOURCE: Mutex<u64> = Mutex::new(1);
 static TOKEN: AtomicU32 = AtomicU32::new(1);
+static POLL_MATCHED: AtomicU64 = AtomicU64::new(0);
+static POLL_MISSED: AtomicU64 = AtomicU64::new(0);
 static TIMING: Mutex<Timing> = Mutex::new(Timing { uploads: 0, deliveries: 0, last: None });
+
+pub(super) fn record_poll(matched: bool) {
+    let counter = if matched { &POLL_MATCHED } else { &POLL_MISSED };
+    counter.fetch_add(1, Ordering::Relaxed);
+}
 
 struct Timing {
     uploads: u64,
@@ -51,7 +58,9 @@ fn sample_timing(operation: u64, log: &ImportLog) {
         timing.last = Some(now);
         if let Ok(epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
             log.record("array.sample", 0, format_args!(
-                "realtime_ns={} uploads={} deliveries={}", epoch.as_nanos(), timing.uploads, timing.deliveries));
+                "realtime_ns={} uploads={} deliveries={} marker_ready={} marker_timeout={}",
+                epoch.as_nanos(), timing.uploads, timing.deliveries,
+                POLL_MATCHED.load(Ordering::Relaxed), POLL_MISSED.load(Ordering::Relaxed)));
         }
     }
 }
@@ -268,7 +277,6 @@ pub(crate) unsafe fn dispatch(call: &mut unixlib::Call) -> Result<(), CUerror> {
 // A live pair holds a HIP event and Vulkan buffers owned by this CUDA context.
 // Refuse teardown until the experiment's resources have been unregistered.
 pub(crate) fn blocks_context_destroy(call: &unixlib::Call) -> bool {
-    if !relay::enabled() { return false; }
     const DESTROY: u64 = unixlib::function_id("cuCtxDestroy");
     const DESTROY_V2: u64 = unixlib::function_id("cuCtxDestroy_v2");
     const DETACH: u64 = unixlib::function_id("cuCtxDetach");
@@ -277,9 +285,9 @@ pub(crate) fn blocks_context_destroy(call: &unixlib::Call) -> bool {
     const PRIMARY_RESET: u64 = unixlib::function_id("cuDevicePrimaryCtxReset");
     const PRIMARY_RESET_V2: u64 = unixlib::function_id("cuDevicePrimaryCtxReset_v2");
     match call.function {
-        DESTROY | DESTROY_V2 | DETACH => RESOURCES.lock().map_or(true, |resources|
+        DESTROY | DESTROY_V2 | DETACH if relay::enabled() => RESOURCES.lock().map_or(true, |resources|
             resources.values().any(|resource| resource.context == call.args[0] as usize)),
-        PRIMARY_RELEASE | PRIMARY_RELEASE_V2 | PRIMARY_RESET | PRIMARY_RESET_V2 =>
+        PRIMARY_RELEASE | PRIMARY_RELEASE_V2 | PRIMARY_RESET | PRIMARY_RESET_V2 if relay::enabled() =>
             RESOURCES.lock().map_or(true, |resources| !resources.is_empty()),
         _ => false,
     }

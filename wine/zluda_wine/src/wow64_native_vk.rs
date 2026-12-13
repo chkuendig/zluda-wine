@@ -239,9 +239,19 @@ impl Worker {
                     || {
                         if let Some(polls) = job.polls {
                             let [epoch, count, begin, ready, matched] = unsafe { polls.read() };
-                            log.record("native.poll", i32::from(epoch != u64::from(polls.epoch)), format_args!(
-                                "epoch={epoch} token={} polls={count} begin_ticks={begin} ready_ticks={ready} matched={matched}",
-                                job.token));
+                            let same_epoch = epoch == u64::from(polls.epoch);
+                            if polls.count_only {
+                                let ready = same_epoch && matched == 1;
+                                super::graphics_relay::record_poll(ready);
+                                if !ready {
+                                    log.record("native.marker_timeout", FAILED, format_args!(
+                                        "epoch={} token={} read_epoch={epoch} matched={matched}", job.epoch, job.token));
+                                }
+                            } else {
+                                log.record("native.poll", i32::from(!same_epoch), format_args!(
+                                    "epoch={epoch} token={} polls={count} begin_ticks={begin} ready_ticks={ready} matched={matched}",
+                                    job.token));
+                            }
                         }
                         shared.completed.store(job.epoch, Ordering::Release);
                         let signal = vk::SemaphoreSignalInfo::default().semaphore(returned)
