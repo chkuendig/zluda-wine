@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Module globals, PTX selection and the bounded 32-bit kernel argument ABI.
 use super::*;
+
+#[path = "legacy_fatbin_trace.rs"]
+mod legacy_fatbin_trace;
 type GlobalsFn = unsafe extern "C" fn(*mut *const c_char, *mut *const c_void,
     *mut u32, *mut u32, *mut u32, usize) -> i32;
 type ArgsFn = unsafe extern "C" fn(*mut ArgInfo, *mut u32, usize) -> i32;
@@ -51,7 +54,11 @@ unsafe fn fatbin_has_ptx(data: *const u8) -> i32 {
 }
 
 unsafe fn legacy_ptx(image: u32) -> Result<*const u8, i32> {
-    if image > u32::MAX - 28 || read32(image + 4) != 3 { return Err(UNSUPPORTED); }
+    if image > u32::MAX - 28 { return Err(UNSUPPORTED); }
+    if read32(image + 4) != 3 {
+        legacy_fatbin_trace::record(image);
+        return Err(UNSUPPORTED);
+    }
     let table = read32(image + 24);
     if table == 0 || table > u32::MAX - 8 { return Err(INVALID); }
     // Version 3 contains PE32 (profile, PTX) pointers, not a native fatbin.
