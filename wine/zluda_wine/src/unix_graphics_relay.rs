@@ -301,10 +301,11 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             }
             Ok(())
         }
-        relay::RETURN if resource.suspended => {
+        relay::RETURN if resource.suspended || resource.pair.lost() => {
             call.args[4] = 0;
             Ok(())
         }
+        relay::UPLOAD | relay::ACQUIRE if resource.pair.lost() => Ok(()),
         relay::UPLOAD => resource.upload(a, b),
         relay::RETURN => resource.return_epoch(a, b != 0).map(|token| call.args[4] = u64::from(token)),
         relay::ACQUIRE => resource.pair.acquire(resource.epoch, a != 0),

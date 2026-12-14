@@ -309,9 +309,12 @@ impl Alias {
         Ok(())
     }
 
-    pub(super) fn uses_default_stream(&self) -> bool {
-        !self.suspended && !self.native_vk.as_ref().is_some_and(native_vk::Pair::lost)
-            && self.gate.as_ref().is_some_and(|gate| gate.active())
+    fn bypass(&self) -> bool {
+        self.suspended || self.native_vk.as_ref().is_some_and(native_vk::Pair::lost)
+    }
+
+    fn uses_default_stream(&self) -> bool {
+        !self.bypass() && self.gate.as_ref().is_some_and(|gate| gate.active())
     }
 
     pub(super) unsafe fn close(&mut self) -> Answer {
@@ -362,7 +365,9 @@ impl State {
 
     unsafe fn complete_nondefault_graphics(&mut self) -> Answer {
         if self.context().graphics_nondefault_work {
-            native("cuCtxSynchronize", &[])?;
+            if self.context().graphics_memory.iter().any(Alias::uses_default_stream) {
+                native("cuCtxSynchronize", &[])?;
+            }
             self.context_mut().graphics_nondefault_work = false;
         }
         Ok(())
@@ -404,7 +409,7 @@ impl State {
                 write32(args[2], u32::from(pair.lost()));
                 Ok(())
             }
-            NATIVE_VK_ACQUIRE if alias.suspended => Ok(()),
+            NATIVE_VK_ACQUIRE if alias.suspended || pair.lost() => Ok(()),
             NATIVE_VK_ACQUIRE => pair.acquire(epoch, args[3] != 0),
             NATIVE_VK_CHECK if graphics_oracle() => pair.check(epoch, args[3]),
             _ => Err(INVALID),
@@ -456,14 +461,14 @@ impl State {
             .ok_or(INVALID_HANDLE)?;
         let bytes = self.context().graphics_memory[index].bytes as u32;
         let output_source = if op == C32_GRAPHICS_RETURN { self.translate(args[3], bytes)? } else { 0 };
-        if op == C32_GRAPHICS_RETURN && !self.context().graphics_memory[index].suspended {
+        if op == C32_GRAPHICS_RETURN && !self.context().graphics_memory[index].bypass() {
             self.complete_nondefault_graphics()?;
         }
         let context = self.context_mut();
         let alias = &mut context.graphics_memory[index];
         match op {
             C32_GRAPHICS_ARM => {
-                if alias.suspended { return Ok(()); }
+                if alias.bypass() { return Ok(()); }
                 alias.hip.verify_device(alias.pci, None)?;
                 let gate = alias.gate.as_mut().ok_or(INVALID)?;
                 gate.arm(args[1])?;
@@ -477,7 +482,7 @@ impl State {
             }
             C32_GRAPHICS_COMPARE => alias.compare(args[1]),
             C32_GRAPHICS_RETURN if args[1] != 0 && args[2] != 0 && args[4] != 0 => {
-                if alias.suspended { write32(args[1], 0); return Ok(()); }
+                if alias.bypass() { write32(args[1], 0); return Ok(()); }
                 let output = alias.output.as_ref().filter(|out| out.offset == args[3]).ok_or(INVALID_HANDLE)?;
                 let gate = alias.gate.as_mut().ok_or(INVALID)?;
                 if args[5] != 0 {
