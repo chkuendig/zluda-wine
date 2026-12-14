@@ -22,8 +22,14 @@ impl Resource {
         let (interop, client, image) = protected(t, || com::vk::Interop::surface(t.texture,t.width,t.height))?;
         let request = relay::ArrayRequest {client,image,array:t.array as u64};
         let response = call(relay::PREPARE, unixlib::pack(&request as *const _), 0, 0)?;
-        if response.args[1] == 0 { return Err(CUerror::UNKNOWN); }
-        Ok(Self {interop,layout:image.layout,id:response.args[1]})
+        let id = response.args[1];
+        if id == 0 { return Err(CUerror::UNKNOWN); }
+        let resource = Self {interop,layout:image.layout,id};
+        if let Err(error) = protected(t, || resource.interop.submit(resource.layout, || call(relay::SEED,id,0,0))) {
+            let _ = resource.close();
+            return Err(error);
+        }
+        Ok(resource)
     }
 
     pub(super) unsafe fn close(&self) -> CUresult {
@@ -58,12 +64,14 @@ pub(super) unsafe fn transfer(t: &super::Resource, stream: CUstream, ptsz: bool,
     let id = resource.id;
     if !unmap {
         if oracle { snapshot(t,true); }
-        protected(t, || resource.interop.submit(resource.layout, || call(relay::RELEASE,id,0,0)))?;
+        let result = protected(t, || resource.interop.submit(resource.layout, || call(relay::RELEASE,id,stream,0)))?;
+        if result.args[2] == 0 { return Ok(()); }
         if oracle { reference(t)?; }
         call(relay::UPLOAD,id,stream,if oracle { t.pixels as u64 } else { 0 })?;
     } else {
         let publish = u64::from(t.flags != 1);
-        call(relay::RETURN,id,stream,publish)?;
+        let result = call(relay::RETURN,id,stream,publish)?;
+        if result.args[4] == 0 { return Ok(()); }
         protected(t, || resource.interop.submit(resource.layout, || call(relay::ACQUIRE,id,publish,0)))?;
         if oracle && publish != 0 {
             snapshot(t,true);

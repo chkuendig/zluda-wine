@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Native CUDA array adapters for the shared Vulkan flag and return timeline.
-use super::{graphics_memory::{wait_native_return, Hip, ImportLog, ReturnEvent}, graphics_gate::Gate, native_vk::Pair, *};
+use super::{graphics_memory::{stream_is_capturing, wait_native_return, Hip, ImportLog, ReturnEvent}, graphics_gate::Gate, native_vk::Pair, *};
 use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_relay_protocol as relay};
 use std::{
     collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, AtomicU64, Ordering},
@@ -24,6 +24,8 @@ struct Resource {
     epoch: u32,
     stream: Option<(u64, std::thread::ThreadId)>,
     previous_stream: Option<(u64, std::thread::ThreadId)>,
+    suspended: bool,
+    seed_available: bool,
     oracle: bool,
     log: ImportLog,
 }
@@ -33,10 +35,25 @@ static NEXT_RESOURCE: Mutex<u64> = Mutex::new(1);
 static TOKEN: AtomicU32 = AtomicU32::new(1);
 static POLL_MATCHED: AtomicU64 = AtomicU64::new(0);
 static POLL_MISSED: AtomicU64 = AtomicU64::new(0);
+static POLL_MAX_MATCHED_TICKS: AtomicU64 = AtomicU64::new(0);
+static RETURN_WATCHDOGS: AtomicU64 = AtomicU64::new(0);
+static RETURN_ABANDONED: AtomicU64 = AtomicU64::new(0);
+static RETURN_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static REGISTRATION_SEED_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static TIMING: Mutex<Timing> = Mutex::new(Timing { uploads: 0, deliveries: 0, last: None });
 
-pub(super) fn record_poll(matched: bool) {
+pub(super) fn record_poll(matched: bool, elapsed_ticks: u64) {
     let counter = if matched { &POLL_MATCHED } else { &POLL_MISSED };
+    counter.fetch_add(1, Ordering::Relaxed);
+    if matched { POLL_MAX_MATCHED_TICKS.fetch_max(elapsed_ticks, Ordering::Relaxed); }
+}
+
+pub(super) fn record_return_watchdog() {
+    RETURN_WATCHDOGS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn record_return(completed: bool) {
+    let counter = if completed { &RETURN_COMPLETED } else { &RETURN_ABANDONED };
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -64,8 +81,11 @@ fn sample_timing(operation: u64, log: &ImportLog) {
         if let Ok(epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
             let (ready, missed) = poll_totals();
             log.record("array.sample", 0, format_args!(
-                "realtime_ns={} uploads={} deliveries={} marker_ready={} marker_timeout={}",
-                epoch.as_nanos(), timing.uploads, timing.deliveries, ready, missed));
+                "realtime_ns={} uploads={} deliveries={} marker_ready={} marker_timeout={} marker_max_ticks={} return_watchdogs={} return_abandoned={} return_completed={} seed_fallback={}",
+                epoch.as_nanos(), timing.uploads, timing.deliveries, ready, missed,
+                POLL_MAX_MATCHED_TICKS.load(Ordering::Relaxed), RETURN_WATCHDOGS.load(Ordering::Relaxed),
+                RETURN_ABANDONED.load(Ordering::Relaxed), RETURN_COMPLETED.load(Ordering::Relaxed),
+                REGISTRATION_SEED_FALLBACK.load(Ordering::Relaxed)));
         }
     }
 }
@@ -96,15 +116,15 @@ impl Resource {
         let log = ImportLog::open();
         let hip = Hip::load(&log)?;
         let extent = (bytes as u64).div_ceil(65536) * 65536;
-        let (pair, [input, output, flag], pci) = Pair::new(&request.client, [image; 2], extent)?;
+        let (pair, [input, output, flag], pci) = Pair::new(&request.client, [image; 2], extent, image.width)?;
         hip.verify_device(pci, Some(&log))?;
         let mut resource = Self { pair, hip, gate:None, input:(0,0), output:(0,0), context,
             scratch:0, array:request.array, width:image.width, height:image.height, epoch:0, stream:None,
-            previous_stream:None,
+            previous_stream:None, suspended: false, seed_available: false,
             oracle:graphics_oracle(), log };
         let result = (|| {
             native("cuMemAlloc_v2", &[mutable(&mut resource.scratch), bytes as u64])?;
-            resource.input = hip.import_external(input.as_raw_fd(), extent, "payload", &resource.log)?;
+            resource.input = hip.import_external(input.as_raw_fd(), extent * super::graphics_gate::RING as u64, "payload", &resource.log)?;
             resource.output = hip.import_external(output.as_raw_fd(), extent, "output", &resource.log)?;
             resource.gate = Some(Gate::import(&flag, resource.scratch, hip, bytes, true, false, true, &resource.log)?);
             Ok(())
@@ -148,9 +168,12 @@ impl Resource {
         }
         self.stream = Some((stream, thread));
         let gate = self.gate.as_mut().ok_or(FAILED)?;
+        if self.epoch == 1 && self.seed_available {
+            gate.seed_on(self.input.1, stream)?;
+        }
         gate.arm(self.epoch)?;
         gate.bind()?;
-        gate.enqueue_on(self.input.1, stream as usize)?;
+        gate.enqueue_on(self.input.1 + self.pair.input_offset(self.epoch), stream as usize)?;
         self.array_copy(stream, true)?;
         if self.oracle {
             self.array_copy(stream, false)?;
@@ -248,12 +271,33 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     let resource = resources.get_mut(&id).ok_or(INVALID_HANDLE)?;
     if current_context()? != resource.context { return Err(INVALID_CONTEXT); }
     let result = match operation {
+        relay::SEED => {
+            resource.seed_available = resource.pair.seed_input()?;
+            if !resource.seed_available {
+                REGISTRATION_SEED_FALLBACK.fetch_add(1, Ordering::Relaxed);
+                resource.log.record("array.seed_timeout", 0, format_args!("resource={id}"));
+            }
+            Ok(())
+        }
         relay::RELEASE => {
+            if resource.pair.lost() || stream_is_capturing(a as usize)? { resource.suspended = true; }
+            if resource.suspended {
+                call.args[2] = 0;
+                return Ok(());
+            }
             let epoch = resource.epoch.checked_add(1).ok_or(FAILED)?;
-            resource.pair.release(epoch).map(|()| {
+            if resource.pair.release(epoch)? {
                 resource.epoch = epoch;
                 call.args[2] = u64::from(epoch);
-            })
+            } else {
+                resource.suspended = true;
+                call.args[2] = 0;
+            }
+            Ok(())
+        }
+        relay::RETURN if resource.suspended => {
+            call.args[4] = 0;
+            Ok(())
         }
         relay::UPLOAD => resource.upload(a, b),
         relay::RETURN => resource.return_epoch(a, b != 0).map(|token| call.args[4] = u64::from(token)),
@@ -282,7 +326,7 @@ pub(crate) unsafe fn dispatch(call: &mut unixlib::Call) -> Result<(), CUerror> {
 }
 
 // A live pair holds a HIP event and Vulkan buffers owned by this CUDA context.
-// Refuse teardown until the experiment's resources have been unregistered.
+// Refuse teardown until the registered resources have been unregistered.
 pub(crate) fn blocks_context_destroy(call: &unixlib::Call) -> bool {
     const DESTROY: u64 = unixlib::function_id("cuCtxDestroy");
     const DESTROY_V2: u64 = unixlib::function_id("cuCtxDestroy_v2");

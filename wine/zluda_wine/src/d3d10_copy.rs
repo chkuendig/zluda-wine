@@ -38,6 +38,17 @@ impl Layout {
         Ok(())
     }
 }
+
+pub fn rows_equal(left: &[u8], right: &[u8], pitch: u32, row_bytes: u32) -> bool {
+    let pitch = pitch as usize;
+    let row = row_bytes as usize;
+    if pitch == 0 || row == 0 || row > pitch || left.len() != right.len() || left.len() % pitch != 0 {
+        return false;
+    }
+    left.chunks_exact(pitch).zip(right.chunks_exact(pitch))
+        .all(|(left, right)| left[..row] == right[..row])
+}
+
 pub fn input(flags: u32) -> bool { flags != 2 }
 pub fn output(flags: u32) -> bool { flags != 1 }
 
@@ -71,6 +82,12 @@ mod tests {
         assert!(l.copy(graphics.as_mut_ptr(),1,&mut host,true).is_err());
         assert!(l.copy(std::ptr::null_mut(),4,&mut host,true).is_err());
     }}
+    #[test]
+    fn pixel_oracle_checks_every_row_without_reading_padding() {
+        assert!(rows_equal(&[1, 2, 0, 3, 4, 0], &[1, 2, 99, 3, 4, 55], 3, 2));
+        assert!(!rows_equal(&[1, 2, 0, 3, 4, 0], &[1, 2, 0, 3, 5, 0], 3, 2));
+        assert!(!rows_equal(&[1, 2], &[1, 2], 3, 2));
+    }
     #[test]
     fn map_flags_do_not_reuse_primed_pixels() {
         assert!(input(0)&&output(0));assert!(input(1)&&!output(1));assert!(!input(2)&&output(2));

@@ -5,22 +5,7 @@ use std::{fmt, fs::{File, OpenOptions}, io::Write, os::unix::fs::OpenOptionsExt}
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
-const BYTES: usize = 640 * 400 * 4;
-const PITCH: u32 = 640 * 4;
-const EXTENT: u64 = 1 << 20;
-const SMALL_TEXTURE: u32 = 1 << 20;
-const LARGE_TEXTURE: u32 = 1 << 22;
-
-fn share_bytes(bytes: u32) -> Result<(usize, u64), i32> {
-    match bytes {
-        0 => Ok((BYTES, EXTENT)),
-        SMALL_TEXTURE | LARGE_TEXTURE => Ok((bytes as usize, bytes as u64)),
-        _ => Err(UNSUPPORTED),
-    }
-}
-
 const FAILED: i32 = 999;
-const RETURN_SLOTS: usize = 256;
 
 pub(super) struct ReturnEvent {
     token: u32,
@@ -38,7 +23,7 @@ const HIP_ERROR_NOT_READY: i32 = 600;
 impl ReturnEvent {
     pub(super) unsafe fn record(token: u32, device: i32, stream: usize) -> Answer {
         let mut pending = RETURN_EVENTS.lock().map_err(|_| FAILED)?;
-        if token == 0 || pending.len() == RETURN_SLOTS || pending.iter().any(|job| job.token==token) {
+        if token == 0 || pending.iter().any(|job| job.token==token) {
             return Err(INVALID);
         }
         pending.try_reserve(1).map_err(|_| OOM)?;
@@ -73,7 +58,7 @@ pub(super) unsafe fn wait_native_return(token: u32, timed_out: impl FnOnce()) ->
     let status = (job.set_device)(job.device);
     if status != 0 { return Err(status); }
     wait_for_producer(|| (job.query)(job.event), timed_out,
-        Duration::from_millis(250), Duration::from_secs(5))?;
+        Duration::from_millis(250), Duration::from_secs(10))?;
     // Completion authorizes this handoff even if the driver refuses cleanup.
     (job.destroy)(job.event);
     Ok(())
@@ -98,6 +83,21 @@ pub(super) fn wait_for_producer(
             error => return Err(error),
         }
     }
+}
+
+pub(super) fn abandon_return(token: u32) {
+    // A recorded event may still be pending. Keep the driver handle until
+    // process exit instead of destroying it without confirmed completion.
+    let _ = take_return_event(token);
+}
+
+pub(super) unsafe fn stream_is_capturing(stream: usize) -> Result<bool, i32> {
+    let query: unsafe extern "C" fn(usize, *mut i32) -> i32 =
+        std::mem::transmute(crate::unix_wrappers::symbol(b"hipStreamIsCapturing\0").map_err(|_| UNSUPPORTED)?);
+    let mut state = 0;
+    let status = query(stream, &mut state);
+    if status != 0 { return Err(status); }
+    Ok(state != 0)
 }
 
 pub(super) unsafe fn wait_return(token: u32) -> Answer {
@@ -264,18 +264,20 @@ pub(super) struct Alias {
     pub(super) offset: u32,
     pci: u32,
     bytes: usize,
-    read_write: bool,
+    pitch: u32,
+    row_bytes: u32,
     readback: Vec<u8>,
     pub(super) gate: Option<Gate>,
     output: Option<Output>,
     native_vk: Option<native_vk::Pair>,
+    suspended: bool,
 }
 
 struct Output { offset: u32, imported: usize, mapped: u64 }
 
 impl Alias {
-    unsafe fn import(fd: OwnedFd, offset: u32, pci: u32, bytes: usize, extent: u64, read_write: bool,
-        log: &ImportLog) -> Result<Self, i32> {
+    unsafe fn import(fd: OwnedFd, offset: u32, pci: u32, bytes: usize, extent: u64,
+        pitch: u32, row_bytes: u32, log: &ImportLog) -> Result<Self, i32> {
         let hip = log.result("payload.resolve", Hip::load(log))?;
         log.result("device.verify", hip.verify_device(pci, Some(log)))?;
         let mut readback = Vec::new();
@@ -285,8 +287,8 @@ impl Alias {
         }
         let (imported, mapped) = hip.import_external(fd.as_raw_fd(), extent, "payload", log)?;
         Ok(Self {
-            hip, imported, mapped, offset, pci, bytes, read_write,
-            readback, gate: None, output: None, native_vk: None,
+            hip, imported, mapped, offset, pci, bytes, pitch, row_bytes,
+            readback, gate: None, output: None, native_vk: None, suspended: false,
         })
     }
 
@@ -297,8 +299,9 @@ impl Alias {
         self.hip.verify_device(self.pci, None)?;
         let gate = self.gate.as_mut().ok_or(INVALID)?;
         let source = gate.comparison_address()?;
+        let expected = std::slice::from_raw_parts(ptr::<u8>(reference), self.bytes);
         if (self.hip.read)(self.readback.as_mut_ptr(), source, self.bytes, 2) != 0 ||
-            std::slice::from_raw_parts(ptr::<u8>(reference), self.bytes) != self.readback.as_slice()
+            !crate::d3d10_copy::rows_equal(expected, &self.readback, self.pitch, self.row_bytes)
         {
             return Err(FAILED);
         }
@@ -306,27 +309,9 @@ impl Alias {
         Ok(())
     }
 
-    pub(super) fn note_gated_binding(&mut self, offset: u32, pitch: u32, row: usize, span: usize) -> Answer {
-        if !self.read_write && offset == self.offset {
-            if let Some(gate) = self.gate.as_mut().filter(|gate| gate.active()) {
-                if pitch != PITCH || row != PITCH as usize || span != BYTES { return Err(UNSUPPORTED); }
-                return gate.bind();
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn uses_default_stream(&self) -> bool {
-        self.read_write && self.gate.as_ref().is_some_and(|gate| gate.active())
-    }
-
-    pub(super) fn requires_gated_launch(&self) -> bool {
-        !self.read_write && self.gate.as_ref().is_some_and(|gate| gate.active())
-    }
-
-    pub(super) unsafe fn enqueue_gate(&mut self, stream: usize) -> Answer {
-        let gate = self.gate.as_mut().ok_or(INVALID)?;
-        gate.enqueue(self.mapped, stream)
+        !self.suspended && !self.native_vk.as_ref().is_some_and(native_vk::Pair::lost)
+            && self.gate.as_ref().is_some_and(|gate| gate.active())
     }
 
     pub(super) unsafe fn close(&mut self) -> Answer {
@@ -377,43 +362,49 @@ impl State {
         let pair = alias.native_vk.as_mut().ok_or(INVALID_HANDLE)?;
         let epoch = args[2];
         match args[1] {
-            NATIVE_VK_RELEASE => pair.release(epoch),
+            NATIVE_VK_RELEASE => {
+                if pair.lost() || stream_is_capturing(0)? {
+                    alias.suspended = true;
+                }
+                if !alias.suspended && !pair.release(epoch)? { alias.suspended = true; }
+                Ok(())
+            }
             NATIVE_VK_POST => {
+                if alias.suspended || args[3] == 0 { return Ok(()); }
                 let polls = alias.gate.as_ref().and_then(|gate| gate.poll_record(epoch, !graphics_oracle()));
                 pair.post(epoch, args[3], polls)
             }
-            NATIVE_VK_ACQUIRE => pair.acquire(epoch, true),
+            NATIVE_VK_ACQUIRE if alias.suspended => Ok(()),
+            NATIVE_VK_ACQUIRE => pair.acquire(epoch, args[3] != 0),
             NATIVE_VK_CHECK if graphics_oracle() => pair.check(epoch, args[3]),
             _ => Err(INVALID),
         }
     }
 
     unsafe fn prepare_native_pair(&mut self, offset: u32, request: VkPairRequest, pci_out: u32) -> Answer {
-        let read_write = request.bytes != 1024000;
-        let (bytes, extent) = share_bytes(if read_write { request.bytes } else { 0 })?;
         let [input, output] = request.images;
-        let right_shape = match (request.bytes, input.width, input.height, input.format) {
-            (1024000, 640, 400, 37 | 44) => true, // RGBA8 / BGRA8
-            (1048576, 256, 256, 109) | (4194304, 512, 512, 109) => true, // RGBA32F
-            _ => false,
-        };
-        if !right_shape || input.image() == 0 || output.image() == 0 ||
-            (input.image() == output.image()) != read_write ||
-            (offset == request.output_offset) != read_write ||
+        let bytes = request.bytes as usize;
+        let extent = (bytes as u64).div_ceil(65536) * 65536;
+        let row_texels = native_vk::row_texels(input, request.pitch, request.bytes)?;
+        let read_write = request.publish != 0;
+        if bytes == 0 || input.image() == 0 || output.image() == 0 ||
+            (input.image() == output.image()) != (offset == request.output_offset) ||
             (input.format, input.width, input.height) != (output.format, output.width, output.height) ||
             input.layout == 0 || output.layout == 0
         { return Err(UNSUPPORTED); }
         let destination = self.translate(offset, bytes as u32)?;
         self.translate(request.output_offset, bytes as u32)?;
         let aliases = &mut self.context_mut().graphics_memory;
-        if aliases.len() >= 3 || aliases.iter().any(|alias| alias.offset == offset || !read_write && !alias.read_write) {
+        if aliases.iter().any(|alias| alias.offset == offset) {
             return Err(UNSUPPORTED);
         }
         aliases.try_reserve(1).map_err(|_| OOM)?;
         let log = ImportLog::open();
         let (pair, [input, output, flag], pci) = log.result("native.prepare",
-            native_vk::Pair::new(&request.client.map(u64::from), request.images, extent))?;
-        let mut alias = Alias::import(input, offset, pci, bytes, extent, read_write, &log)?;
+            native_vk::Pair::new(&request.client.map(u64::from), request.images, extent, row_texels))?;
+        let row_bytes = input.width * (request.pitch / row_texels);
+        let mut alias = Alias::import(input, offset, pci, bytes, extent * super::graphics_gate::RING as u64,
+            request.pitch, row_bytes, &log)?;
         let result = (|| {
             alias.gate = Some(Gate::import(&flag, destination, alias.hip, bytes, read_write, true, true, &log)?);
             let (imported, mapped) = alias.hip.import_external(output.as_raw_fd(), extent, "output", &log)?;
@@ -439,21 +430,28 @@ impl State {
         let alias = &mut context.graphics_memory[index];
         match op {
             C32_GRAPHICS_ARM => {
+                if alias.suspended { return Ok(()); }
                 alias.hip.verify_device(alias.pci, None)?;
                 let gate = alias.gate.as_mut().ok_or(INVALID)?;
                 gate.arm(args[1])?;
-                if alias.read_write {
-                    // The game accesses these read/write mappings through legacy stream 0.
-                    // Enqueue before returning the mapped pointer to the caller.
-                    gate.bind()?;
-                    gate.enqueue(alias.mapped, 0)?;
-                }
-                Ok(())
+                // D3D10 Map has no stream argument. Enqueue once on the
+                // legacy stream before returning any mapped data. A pause or
+                // an Unmap with no texture bind or game kernel stays valid.
+                gate.bind()?;
+                let offset = alias.native_vk.as_ref().ok_or(INVALID)?.input_offset(args[1]);
+                gate.enqueue(alias.mapped + offset, 0)
+
             }
             C32_GRAPHICS_COMPARE => alias.compare(args[1]),
             C32_GRAPHICS_RETURN if args[1] != 0 && args[2] != 0 && args[4] != 0 => {
+                if alias.suspended { write32(args[1], 0); return Ok(()); }
                 let output = alias.output.as_ref().filter(|out| out.offset == args[3]).ok_or(INVALID_HANDLE)?;
-                alias.gate.as_mut().ok_or(INVALID)?.publish(args[2], output_source, output.mapped, graphics_oracle())?;
+                let gate = alias.gate.as_mut().ok_or(INVALID)?;
+                if args[5] != 0 {
+                    gate.publish(args[2], output_source, output.mapped, graphics_oracle())?;
+                } else {
+                    gate.finish_read_only(args[2])?;
+                }
                 let mut device = -1;
                 if (alias.hip.get_device)(&mut device) != 0 || device < 0 { return Err(FAILED); }
                 ReturnEvent::record(args[4], device, 0)?;

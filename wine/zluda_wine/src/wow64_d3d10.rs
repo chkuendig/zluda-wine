@@ -118,21 +118,18 @@ struct SharedStage {
     epoch: u32,
     checked_epoch: u32,
     output_epoch: u32,
-    output_index: u32,
-    output_offset: u32,
     native: NativeVkStage,
     return_token: u32,
 }
 struct NativeVkStage {
     device: com::Owned,
-    surfaces: [com::Owned; 2],
-    layouts: [u32; 2],
-    separate_output: bool,
+    surface: com::Owned,
+    layout: u32,
 }
 struct Resource {identity:com::Owned,source:com::Owned,staging:com::Owned,context:com::Owned,
     multithread:com::Owned,ready:com::Owned,ctx:u32,layout:Layout,allocation:u32,device:u32,index:u32,
     host:Vec<u8>,flags:u32,mapped:bool,poisoned:bool,
-    shared: Option<SharedStage>, active: bool}
+    shared: Option<SharedStage>, shared_unavailable: bool, active: bool}
 struct Registry {owner:u32,bindings:Vec<Binding>,resources:Vec<Box<Resource>>}
 static REGISTRY:Mutex<Registry>=Mutex::new(Registry{owner:0,bindings:Vec::new(),resources:Vec::new()});
 // ZLUDA_WINE_GRAPHICS_RELAY_TIMING=1 appends one line per relay leg to the ZLUDA_WINE_CALL_LOG file (stderr when
@@ -365,76 +362,28 @@ unsafe fn register(resource:usize,flags:u32)->Answer{
     let device=d3d10_copy::align(allocation,alignment)?;
     let index=timing::next_index();
     let r=Resource{identity,source,staging,context,multithread,ready,ctx,layout,allocation,device,index,host,
-        flags:0,mapped:false,poisoned:false,shared:None,active:false};
+        flags:0,mapped:false,poisoned:false,shared:None,shared_unavailable:false,active:false};
     REGISTRY.lock().resources.push(Box::new(r));
     if on{timing::registered(index,&layout,start);}
     Ok(())
 }
-fn paired_texture_layout(layout: Layout) -> bool {
-    layout.texture && (layout.width, layout.height, layout.row, layout.pitch, layout.bytes)
-        == (640, 400, 2560, 2560, 1024000)
-}
-
-fn shared_read_write(r: &Resource) -> bool {
-    r.flags == 0 && r.layout.texture &&
-        matches!((r.layout.width, r.layout.height, r.layout.row, r.layout.pitch, r.layout.bytes),
-            (512, 512, 8192, 8192, 4194304) | (256, 256, 4096, 4096, 1048576))
-}
-
-fn paired_texture_output(input: &Resource) -> Answer<*const Resource> {
-    let output = if shared_read_write(input) {
-        std::ptr::from_ref(input)
-    } else {
-        let registry = REGISTRY.lock();
-        let mut matching = registry.resources.iter().filter(|r| r.index!=input.index && r.ctx==input.ctx &&
-            r.mapped && !r.poisoned && r.flags==0 && r.layout.texture && r.layout.width==640 &&
-            r.layout.height==400 && r.layout.pitch==2560 && r.layout.bytes==1024000);
-        let output = matching.next().ok_or(UNSUPPORTED)?;
-        if matching.next().is_some() { return Err(UNSUPPORTED); }
-        &**output as *const Resource
-    };
-    Ok(output)
-}
-
-unsafe fn prepare_native_vk(input: &mut Resource, read_write: bool) -> Answer {
-    let output = paired_texture_output(input)?;
-    let source = com::query((*output).source.0, &com::TEXTURE)?;
-    let surfaces = [com::query(input.source.0, &com::VK_SURFACE)?, com::query(source.0, &com::VK_SURFACE)?];
-    let device = com::vk_device(surfaces[0].0)?;
-    let other = com::vk_device(surfaces[1].0)?;
+unsafe fn prepare_native_vk(resource: &mut Resource) -> Answer {
+    let surface = com::query(resource.source.0, &com::VK_SURFACE)?;
+    let device = com::vk_device(surface.0)?;
     let client = com::vk_handles(device.0)?;
-    if com::vk_handles(other.0)? != client || (input.index == (*output).index) != read_write {
-        return Err(UNSUPPORTED);
-    }
-    let request = guarded(input, || -> Answer<VkPairRequest> {
-        Ok(VkPairRequest { client, images: [
-            com::vk_image(surfaces[0].0, input.layout)?,
-            com::vk_image(surfaces[1].0, (*output).layout)?,
-        ], bytes:input.layout.bytes, output_offset:(*output).device })
-    })?;
+    let image = guarded(resource, || com::vk_image(surface.0, resource.layout))?;
+    let request = VkPairRequest { client, images: [image; 2], bytes: resource.layout.bytes,
+        pitch: resource.layout.pitch, publish: 1, output_offset: resource.device };
     let mut pci = 0;
-    cuda(C32_NATIVE_VK_PAIR, &[input.device, NATIVE_VK_PREPARE, pointer(&request), pointer(&mut pci)])?;
-    if trace_open() {
-        let incoming = com::texture_desc(input.source.0);
-        let outgoing = com::texture_desc(source.0);
-        let _ = trace_text(format!(
-            "{} {:x} d3d10_native_surface i={} output={} input_misc={:#x} output_misc={:#x} input_layout={} output_layout={}\n",
-            now_us(), GetCurrentThreadId(), input.index, (*output).index, incoming.misc,
-            outgoing.misc, request.images[0].layout, request.images[1].layout,
-        ).as_bytes());
-    }
-    traced("d3d10_relay_output_import", &[input.index, (*output).index, pci, input.layout.bytes], || 0);
-    input.shared = Some(SharedStage {
-        epoch: 0, checked_epoch: 0, output_epoch: 0, output_index: (*output).index,
-        output_offset: (*output).device, return_token: 0,
-        native: NativeVkStage { device, surfaces, layouts: request.images.map(|image| image.layout),
-            separate_output: !read_write },
-    });
+    cuda(C32_NATIVE_VK_PAIR, &[resource.device, NATIVE_VK_PREPARE, pointer(&request), pointer(&mut pci)])?;
+    traced("d3d10_relay_output_import", &[resource.index, resource.index, pci, resource.layout.bytes], || 0);
+    resource.shared = Some(SharedStage { epoch: 0, checked_epoch: 0, output_epoch: 0, return_token: 0,
+        native: NativeVkStage { device, surface, layout: image.layout } });
     Ok(())
 }
 
-fn marker_resource(r: &Resource) -> bool {
-    (r.flags == 1 || shared_read_write(r)) && r.shared.is_some()
+fn marker_resource(resource: &Resource) -> bool {
+    resource.shared.is_some()
 }
 
 unsafe fn map_shared_input(r: &mut Resource) -> Answer {
@@ -445,10 +394,7 @@ unsafe fn map_shared_input(r: &mut Resource) -> Answer {
         // It is mapped only after the existing return fence.
         if graphics_oracle() { com::copy(r.context.0, r.staging.0, r.source.0); }
         let native = &stage.native;
-        com::vk_handoff_layout(native.device.0, native.surfaces[0].0, native.layouts[0]);
-        if epoch == 1 && native.separate_output {
-            com::vk_handoff_layout(native.device.0, native.surfaces[1].0, native.layouts[1]);
-        }
+        com::vk_handoff_layout(native.device.0, native.surface.0, native.layout);
         com::vk_submit(native.device.0, || cuda(C32_NATIVE_VK_PAIR,
             &[r.device, NATIVE_VK_RELEASE, epoch]))
     })?;
@@ -482,13 +428,15 @@ unsafe fn finish_shared_input(r: &mut Resource) -> Answer {
     static RETURN_TOKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     use std::sync::atomic::Ordering::Relaxed;
     let token = RETURN_TOKEN.fetch_update(Relaxed, Relaxed, |value| value.checked_add(1)).map_err(|_| UNKNOWN)?;
-    cuda(C32_GRAPHICS_RETURN, &[r.device, pointer(&mut used), epoch, stage.output_offset, token])?;
-    if let Err(error) = cuda(C32_NATIVE_VK_PAIR, &[r.device, NATIVE_VK_POST, epoch, token]) {
-        let _ = call(C32_GRAPHICS_WAIT_RETURN, &[token]);
-        return Err(error);
+    cuda(C32_GRAPHICS_RETURN, &[r.device, pointer(&mut used), epoch, r.device, token, u32::from(d3d10_copy::output(r.flags))])?;
+    if used != 0 {
+        if let Err(error) = cuda(C32_NATIVE_VK_PAIR, &[r.device, NATIVE_VK_POST, epoch, token]) {
+            let _ = call(C32_GRAPHICS_WAIT_RETURN, &[token]);
+            return Err(error);
+        }
     }
     traced("d3d10_relay_return", &[r.index, epoch, used, token], || 0);
-    r.shared.as_mut().ok_or(UNKNOWN)?.return_token = token;
+    r.shared.as_mut().ok_or(UNKNOWN)?.return_token = if used == 0 { 0 } else { token };
     r.active = false;
     Ok(())
 }
@@ -502,34 +450,24 @@ impl OracleStep {
     }
 }
 
-fn paired_input(ctx: u32, output: u32) -> Option<*mut Resource> {
-    REGISTRY.lock().resources.iter().find(|input| input.ctx == ctx &&
-        input.shared.as_ref().is_some_and(|stage| stage.output_index == output))
-        .map(|input| (&**input as *const Resource).cast_mut())
-}
-
 unsafe fn publish_shared_output(r: &mut Resource, t: timing::Leg) -> Answer<bool> {
-    if r.flags != 0 || !(paired_texture_layout(r.layout) || shared_read_write(r)) {
-        return Ok(false);
-    }
-    let Some(input_ptr) = paired_input(r.ctx, r.index) else { return Ok(false); };
-    let same = std::ptr::eq(input_ptr, r);
-    let input = if same { &*r } else { &*input_ptr };
-    let stage = input.shared.as_ref().ok_or(UNKNOWN)?;
+    let Some(stage) = r.shared.as_ref() else { return Ok(false); };
     let epoch = stage.epoch;
     if epoch == 0 { return Ok(false); } // Initial legacy Map/Unmap.
     let oracle = graphics_oracle();
+    let publish = d3d10_copy::output(r.flags);
     let index = r.index;
     let step = |name| OracleStep { resource:index, epoch, name };
-    if input.active || stage.output_epoch >= epoch || oracle && stage.checked_epoch != epoch {
+    if r.active || stage.output_epoch >= epoch || oracle && stage.checked_epoch != epoch {
         step("d3d10_relay_output_precondition").record(UNKNOWN, stage.checked_epoch);
         return Err(UNKNOWN);
     }
-    let origin = input.device;
+    let origin = r.device;
     let token = stage.return_token;
+    if token == 0 { return Ok(true); }
     let native = &stage.native;
-    let (device, surface, layout) = (native.device.0, native.surfaces[1].0, native.layouts[1]);
-    if oracle {
+    let (device, surface, layout) = (native.device.0, native.surface.0, native.layout);
+    if oracle && publish {
         cuda(C32_NATIVE_VK_PAIR, &[origin, NATIVE_VK_CHECK, epoch, token])?;
         let status = traced("d3d10_relay_output_dtoh", &[r.index,epoch,r.layout.bytes],
             || call(C32_DTOH, &[pointer(r.host.as_mut_ptr()),r.device,r.layout.bytes]));
@@ -537,22 +475,21 @@ unsafe fn publish_shared_output(r: &mut Resource, t: timing::Leg) -> Answer<bool
     }
     guarded(r, || {
         com::vk_handoff_layout(device, surface, layout);
-        com::vk_submit(device, || cuda(C32_NATIVE_VK_PAIR, &[origin, NATIVE_VK_ACQUIRE, epoch]))
+        com::vk_submit(device, || cuda(C32_NATIVE_VK_PAIR, &[origin, NATIVE_VK_ACQUIRE, epoch, u32::from(publish)]))
     })?;
-    step("d3d10_relay_output_copy_to_texture_issued").record(0, r.layout.bytes);
-    if oracle {
+    if publish { step("d3d10_relay_output_copy_to_texture_issued").record(0, r.layout.bytes); }
+    if oracle && publish {
         let mut expected = Vec::new();
         expected.try_reserve_exact(r.host.len()).map_err(|_| OOM)?;
         expected.extend_from_slice(&r.host);
         guarded(r, || com::copy(r.context.0, r.staging.0, r.source.0));
         wait_for_query(r, t, Some(step("d3d10_relay_output_query_readback")))?;
         stage_rows_recorded(r, true, t, Some(epoch))?;
-        let status = if r.host == expected { 0 } else { UNKNOWN };
+        let status = if d3d10_copy::rows_equal(&r.host, &expected, r.layout.pitch, r.layout.row) { 0 } else { UNKNOWN };
         traced("d3d10_relay_output_equal", &[r.index, epoch, r.layout.bytes], || status);
         if status != 0 { return Err(status); }
     }
-    let input = if same { r } else { &mut *input_ptr };
-    input.shared.as_mut().ok_or(UNKNOWN)?.output_epoch = epoch;
+    r.shared.as_mut().ok_or(UNKNOWN)?.output_epoch = epoch;
     Ok(true)
 }
 
@@ -564,21 +501,14 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
         if found.contains(&r){return Err(INVALID_HANDLE);}let rref=&*r;
         if rref.poisoned{return Err(UNKNOWN);}if rref.mapped!=unmap{return Err(if unmap{NOT_MAPPED}else{ALREADY_MAPPED});}found.push(r);}
     let on=crate::interop::timing();let batch=if on{timing::batch()}else{0};
-    let companions = found.iter().map(|&resource| paired_input(ctx, (*resource).index)).collect::<Vec<_>>();
-    let owns_shared_resources = found.iter().zip(&companions).all(|(&resource, companion)| {
-        let input = &*companion.unwrap_or(resource);
-        marker_resource(input) && input.shared.as_ref().is_some_and(|stage| !unmap || stage.epoch != 0)
+    let owns_shared_resources = found.iter().all(|&resource| {
+        let input = &*resource;
+        input.shared.as_ref().is_some_and(|stage| !unmap || stage.epoch != 0)
     });
     let skip_sync = owns_shared_resources && (!unmap || !graphics_oracle());
-    let mut active = Vec::new();
-    if unmap && graphics_oracle() {
-        for (&resource, companion) in found.iter().zip(&companions) {
-            let input = companion.unwrap_or(resource);
-            if (*input).active && marker_resource(&*input) && !active.contains(&input) {
-                active.push(input);
-            }
-        }
-    }
+    let active: Vec<_> = if unmap && graphics_oracle() {
+        found.iter().copied().filter(|&input| (*input).active && marker_resource(&*input)).collect()
+    } else { Vec::new() };
     if !skip_sync && (unmap || found.iter().any(|&p| !marker_resource(&*p))) {
         let sync_start=now_us();
         if let Err(error) = cuda(C32_CTX_SYNC,&[]) {
@@ -593,7 +523,7 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
             return Err(error);
         }
     }
-    for (&p, companion) in found.iter().zip(companions){let r=&mut *p;
+    for &p in &found { let r=&mut *p;
         let t=timing::Leg{on,index:r.index,unmap,batch,call:if on{timing::call()}else{0},
             bytes:r.layout.bytes,pitch:r.layout.pitch,flags:r.flags};
         let result=if unmap{
@@ -611,15 +541,18 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
             .and_then(|()|wait(r,t))}else{Ok(())}
     }else if marker_resource(r) {
         map_shared_input(r)
-    }else if companion.is_some() {
-        Ok(()) // A separate companion is wholly overwritten by the compute dispatch.
     }else{
         if d3d10_copy::input(r.flags){let _=timed(t,"copy_in",||{guarded(r,||com::copy(r.context.0,r.staging.0,r.source.0));Ok(())});}
         wait(r,t).and_then(|()|if d3d10_copy::input(r.flags){transfer(r,true,t)}else{Ok(())})
             .and_then(|()| {
-                let read_write = shared_read_write(r);
-                if r.shared.is_none() && (read_write || r.flags == 1 && paired_texture_layout(r.layout)) {
-                    prepare_native_vk(r, read_write)?;
+                // Keep the existing relay for non-private Vulkan objects and
+                // formats with no valid linear colour surface.
+                if r.layout.texture && !r.shared_unavailable {
+                    match prepare_native_vk(r) {
+                        Ok(()) => (),
+                        Err(UNSUPPORTED) => r.shared_unavailable = true,
+                        Err(error) => return Err(error),
+                    }
                 }
                 Ok(())
             })

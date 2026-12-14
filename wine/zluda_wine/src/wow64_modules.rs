@@ -189,13 +189,6 @@ impl State {
         if stream != 0 && self.context().graphics_memory.iter().any(|alias| alias.uses_default_stream()) {
             return Err(UNSUPPORTED);
         }
-        let gated = self.context().graphics_memory.iter().position(|alias| alias.requires_gated_launch());
-        if let Some(index) = gated {
-            if nargs != 5 || dimensions != [20, 50, 1, 32, 8, 1, 0] {
-                return Err(UNSUPPORTED);
-            }
-            self.context_mut().graphics_memory[index].enqueue_gate(stream)?;
-        }
         native("cuLaunchKernel", &[self.handles[h].native as u64,
             dimensions[0] as u64, dimensions[1] as u64, dimensions[2] as u64,
             dimensions[3] as u64, dimensions[4] as u64, dimensions[5] as u64,

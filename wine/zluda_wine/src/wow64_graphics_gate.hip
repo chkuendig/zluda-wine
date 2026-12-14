@@ -4,7 +4,7 @@ extern "C" __global__ void poll_shared_input(
     unsigned int* completed, unsigned long long* stats) {
     const unsigned long long start = (unsigned long long)wall_clock64();
     unsigned int ready = 0, polls = 0;
-    for (unsigned int i = 0; i < 200000; ++i) {
+    for (unsigned int i = 0; i < 1000000; ++i) {
         ++polls;
         if (__hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == epoch) {
             ready = 1;
@@ -52,8 +52,15 @@ extern "C" __global__ void copy_shared_input(
 // bounded input wait expired, keep the previous complete shared output.
 extern "C" __global__ void publish_shared_output(
     const unsigned int* completed, unsigned int epoch,
-    const unsigned int* source, unsigned int* shared_output, unsigned int words) {
+    const unsigned int* source, unsigned int* shared_output, unsigned int words,
+    unsigned int* revoked) {
     if (*completed != epoch)
+        return;
+    __shared__ unsigned int cancelled;
+    if (threadIdx.x == 0)
+        cancelled = __hip_atomic_load(revoked, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __syncthreads();
+    if (cancelled)
         return;
     const unsigned int pixel = blockIdx.x * blockDim.x + threadIdx.x;
     if (pixel < words)

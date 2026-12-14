@@ -12,6 +12,7 @@ pub const ACQUIRE: u64 = 4;
 pub const COMPARE_OUTPUT: u64 = 6;
 pub const CLOSE: u64 = 7;
 pub const REGISTER_REFUSED: u64 = 8;
+pub const SEED: u64 = 9;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]

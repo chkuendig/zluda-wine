@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! JC2's Rust-owned staging and submissions on stock DXVK's graphics queue.
-use super::{graphics_memory::{wait_native_return, ImportLog}, graphics_gate::{PollRecord, RING}, *};
+//! Shared staging and submissions on DXVK’s graphics queue.
+use super::{graphics_memory::{abandon_return, wait_native_return, ImportLog}, graphics_gate::{PollRecord, RING}, *};
 use ash::{vk::{self, Handle}, Device, Instance};
 use std::{
     os::fd::{FromRawFd, OwnedFd},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{atomic::{AtomicBool, AtomicU32, Ordering}, mpsc, Arc},
     thread::{self, JoinHandle},
     time::Instant,
@@ -13,7 +14,8 @@ const FAILED: i32 = 999;
 const FLAG_BYTES: u64 = 65536;
 const FLAG_OFFSET: u64 = 4096;
 const ORACLE_NS: u64 = 50_000_000;
-const ACQUIRE_NS: u64 = 250_000_000;
+const REGISTRATION_SEED_NS: u64 = 250_000_000;
+const RING_WAIT_NS: u64 = 10_250_000_000;
 const CLOSE_NS: u64 = 1_000_000_000;
 const OPAQUE_FD: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
 const EXTERNAL: u32 = vk::QUEUE_FAMILY_EXTERNAL;
@@ -162,8 +164,8 @@ impl NativeDevice {
         buffer.memory = vk_result(self.device.allocate_memory(&allocation, None))?;
         vk_result(self.device.bind_buffer_memory(buffer.buffer, buffer.memory, 0))?;
         if zero_flag {
-            let host = vk_result(self.device.map_memory(buffer.memory, FLAG_OFFSET, 4, vk::MemoryMapFlags::empty()))?;
-            std::ptr::write_volatile(host.cast::<u32>(), 0);
+            let host = vk_result(self.device.map_memory(buffer.memory, FLAG_OFFSET, (RING * 4) as u64, vk::MemoryMapFlags::empty()))?;
+            std::ptr::write_bytes(host.cast::<u32>(), 0, RING);
             self.device.unmap_memory(buffer.memory);
         }
         let fd_api = ash::khr::external_memory_fd::Device::new(&self.instance, &self.device);
@@ -211,8 +213,14 @@ struct WorkerState {
     completed: AtomicU32,
 }
 
-fn signal_completed_return(wait: impl FnOnce() -> Answer, signal: impl FnOnce() -> Answer) -> Answer {
-    wait()?;
+fn finish_return(
+    already_lost: bool, wait: impl FnOnce() -> Answer, abandon: impl FnOnce(i32),
+    signal: impl FnOnce() -> Answer,
+) -> Answer {
+    let completion = if already_lost { Err(FAILED) } else {
+        catch_unwind(AssertUnwindSafe(wait)).unwrap_or(Err(FAILED))
+    };
+    if let Err(status) = completion { abandon(status); }
     signal()
 }
 
@@ -231,49 +239,64 @@ impl Worker {
         let thread = thread::Builder::new().name("zluda-vk-return".into()).spawn(move || {
             let log = ImportLog::open();
             for job in receive {
-                let result = signal_completed_return(
-                    || unsafe { wait_native_return(job.token, || {
-                        shared.failed.store(true, Ordering::Release);
-                        log.record("native.return_timeout", FAILED,
-                            format_args!("epoch={} token={}", job.epoch, job.token));
-                    }) },
-                    || {
+                let mut abandoned = None;
+                let mut poll_receipt = None;
+                let result = finish_return(
+                    shared.failed.load(Ordering::Acquire),
+                    || unsafe {
+                        wait_native_return(job.token, super::graphics_relay::record_return_watchdog)?;
                         if let Some(polls) = job.polls {
-                            let [epoch, count, begin, ready, matched] = unsafe { polls.read() };
+                            let [epoch, count, begin, ready, matched] = polls.read();
                             let same_epoch = epoch == u64::from(polls.epoch);
                             let marker_matched = same_epoch && matched == 1;
-                            super::graphics_relay::record_poll(marker_matched);
-                            if !marker_matched {
-                                log.record("native.marker_timeout", FAILED, format_args!(
-                                    "epoch={} token={} read_epoch={epoch} matched={matched} polls={count} begin_ticks={begin} ready_ticks={ready}",
-                                    job.epoch, job.token));
-                            }
-                            if !polls.count_only {
-                                log.record("native.poll", i32::from(!same_epoch), format_args!(
-                                    "epoch={epoch} token={} polls={count} begin_ticks={begin} ready_ticks={ready} matched={matched}",
-                                    job.token));
-                            } else if log.enabled() && (job.epoch == 1 || job.epoch % 256 == 0) {
-                                let (ready, missed) = super::graphics_relay::poll_totals();
-                                log.record("native.poll_totals", 0, format_args!(
-                                    "epoch={} token={} marker_ready={ready} marker_timeout={missed}",
-                                    job.epoch, job.token));
-                            }
-                            // A marker miss keeps the previous complete input and
-                            // suppresses publication in the GPU kernel. The HIP
-                            // event still authorizes returning the retained output.
+                            super::graphics_relay::record_poll(marker_matched, ready.wrapping_sub(begin));
+                            poll_receipt = Some((polls.count_only, same_epoch, marker_matched,
+                                epoch, count, begin, ready, matched));
                             if !same_epoch || matched > 1 { return Err(FAILED); }
                         }
                         shared.completed.store(job.epoch, Ordering::Release);
+                        Ok(())
+                    },
+                    |status| {
+                        if let Some(polls) = job.polls { unsafe { polls.revoke(); } }
+                        shared.failed.store(true, Ordering::Release);
+                        abandon_return(job.token);
+                        abandoned = Some(status);
+                    },
+                    || {
                         let signal = vk::SemaphoreSignalInfo::default().semaphore(returned)
                             .value(u64::from(job.epoch));
                         unsafe { device.signal_semaphore(&signal) }.map_err(vk::Result::as_raw)
                     },
                 );
-                if let Err(status) = result {
-                    shared.failed.store(true, Ordering::Release);
-                    log.record("native.return_failed", status,
+                super::graphics_relay::record_return(abandoned.is_none() && result.is_ok());
+                // No diagnostic file I/O can delay a graphics signal.
+                if let Some((count_only, same_epoch, marker_matched, epoch, count, begin, ready, matched)) = poll_receipt {
+                    if !marker_matched {
+                        log.record("native.marker_timeout", FAILED, format_args!(
+                            "epoch={} token={} read_epoch={epoch} matched={matched} polls={count} begin_ticks={begin} ready_ticks={ready}",
+                            job.epoch, job.token));
+                    }
+                    if !count_only {
+                        log.record("native.poll", i32::from(!same_epoch), format_args!(
+                            "epoch={epoch} token={} polls={count} begin_ticks={begin} ready_ticks={ready} matched={matched}",
+                            job.token));
+                    } else if log.enabled() && (job.epoch == 1 || job.epoch % 256 == 0) {
+                        let (ready, missed) = super::graphics_relay::poll_totals();
+                        log.record("native.poll_totals", 0, format_args!(
+                            "epoch={} token={} marker_ready={ready} marker_timeout={missed}",
+                            job.epoch, job.token));
+                    }
+                }
+                if let Some(status) = abandoned {
+                    log.record("native.return_abandoned", status,
                         format_args!("epoch={} token={}", job.epoch, job.token));
-                    break;
+                }
+                if let Err(status) = result {
+                    if let Some(polls) = job.polls { unsafe { polls.revoke(); } }
+                    shared.failed.store(true, Ordering::Release);
+                    log.record("native.return_signal_failed", status,
+                        format_args!("epoch={} token={}", job.epoch, job.token));
                 }
             }
         }).map_err(|_| FAILED)?;
@@ -281,7 +304,7 @@ impl Worker {
     }
 
     fn post(&self, job: ReturnJob) -> Result<(), i32> {
-        self.send.as_ref().ok_or(FAILED)?.try_send(job).map_err(|_| FAILED)
+        self.send.as_ref().ok_or(FAILED)?.send(job).map_err(|_| FAILED)
     }
 
     fn close(&mut self) -> Result<(), i32> {
@@ -296,6 +319,7 @@ impl Worker {
 pub(super) struct Pair {
     vk: NativeDevice,
     input: Buffer,
+    input_stride: u64,
     output: Buffer,
     flag: Buffer,
     ready: vk::Semaphore,
@@ -303,26 +327,54 @@ pub(super) struct Pair {
     commands: vk::CommandPool,
     slots: [Slot; RING],
     images: [VkRelayImage; 2],
+    row_texels: u32,
     worker: Option<Worker>,
     epoch: u32,
     posted: u32,
     acquired: u32,
     safe_to_destroy: bool,
+    seed_submitted: bool,
     log: ImportLog,
 }
 
+// Uncompressed colour texel block sizes used by the D3D10 linear relay.
+fn colour_pixel_bytes(format: vk::Format) -> Option<u32> {
+    match format.as_raw() {
+        9..=15 => Some(1), // R8
+        16..=22 | 70..=76 => Some(2), // RG8, R16
+        37..=69 | 77..=83 | 98..=100 => Some(4), // RGBA8, packed 10/10/10/2, RG16, R32
+        91..=97 | 101..=103 => Some(8), // RGBA16, RG32
+        107..=109 => Some(16), // RGBA32
+        _ => None,
+    }
+}
+
+pub(super) fn row_texels(image: VkRelayImage, pitch: u32, bytes: u32) -> Result<u32, i32> {
+    let pixel = colour_pixel_bytes(vk::Format::from_raw(image.format as i32)).ok_or(UNSUPPORTED)?;
+    if image.width == 0 || image.height == 0 || pitch % pixel != 0
+        || pitch / pixel < image.width || pitch.checked_mul(image.height) != Some(bytes)
+        || bytes % 4 != 0
+    {
+        return Err(UNSUPPORTED);
+    }
+    Ok(pitch / pixel)
+}
+
 impl Pair {
-    pub(super) unsafe fn new(client: &[u64; 6], images: [VkRelayImage; 2], extent: u64)
+    pub(super) unsafe fn new(client: &[u64; 6], images: [VkRelayImage; 2], extent: u64, row_texels: u32)
         -> Result<(Self, [OwnedFd; 3], u32), i32>
     {
         let log = ImportLog::open();
         let vk = NativeDevice::load(client, &log)?;
         let pci = vk.pci;
-        let mut pair = Self { vk, input: Buffer::default(), output: Buffer::default(),
+        let mut pair = Self { vk, input: Buffer::default(), input_stride: extent, output: Buffer::default(),
             flag: Buffer::default(), ready: vk::Semaphore::null(), returned: vk::Semaphore::null(),
-            commands: vk::CommandPool::null(), slots: Default::default(), images,
-            worker: None, epoch: 0, posted: 0, acquired: 0, safe_to_destroy: true, log };
-        let input = pair.vk.shared(extent, false, &mut pair.input, &pair.log)?;
+            commands: vk::CommandPool::null(), slots: Default::default(), images, row_texels,
+            worker: None, epoch: 0, posted: 0, acquired: 0, safe_to_destroy: true, seed_submitted: false, log };
+        // Do not let a queued release overwrite the input of an abandoned
+        // epoch. Retain each slot until its ordinary delivery fence finishes.
+        let input_bytes = extent.checked_mul(RING as u64).ok_or(OOM)?;
+        let input = pair.vk.shared(input_bytes, false, &mut pair.input, &pair.log)?;
         let output = pair.vk.shared(extent, false, &mut pair.output, &pair.log)?;
         let flag = pair.vk.shared(FLAG_BYTES, true, &mut pair.flag, &pair.log)?;
         let timeline = |this: &Self| {
@@ -345,9 +397,12 @@ impl Pair {
         Ok((pair, [input, output, flag], pci))
     }
 
+    pub(super) fn lost(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| worker.state.failed.load(Ordering::Acquire))
+    }
+
     fn healthy(&self) -> Answer {
-        if self.worker.as_ref().ok_or(FAILED)?.state.failed.load(Ordering::Acquire) { return Err(FAILED); }
-        Ok(())
+        if self.lost() { Err(FAILED) } else { Ok(()) }
     }
 
     unsafe fn begin(&self, command: vk::CommandBuffer) -> Answer {
@@ -359,7 +414,12 @@ impl Pair {
 
     fn slot(epoch: u32) -> usize { epoch as usize % RING }
 
-    unsafe fn image_copy(&self, command: vk::CommandBuffer, image: VkRelayImage, buffer: vk::Buffer, input: bool) {
+    pub(super) fn input_offset(&self, epoch: u32) -> u64 {
+        Self::slot(epoch) as u64 * self.input_stride
+    }
+
+    unsafe fn image_copy(&self, command: vk::CommandBuffer, image: VkRelayImage, buffer: vk::Buffer,
+        buffer_offset: u64, input: bool) {
         let device = &self.vk.device;
         let image_handle = vk::Image::from_raw(image.image());
         let handoff_layout = vk::ImageLayout::from_raw(image.layout as i32);
@@ -376,7 +436,7 @@ impl Pair {
         device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[],
             &[barrier.old_layout(handoff_layout).new_layout(transfer_layout).src_access_mask(any_access).dst_access_mask(access)]);
-        let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default()
+        let region = vk::BufferImageCopy::default().buffer_offset(buffer_offset).buffer_row_length(self.row_texels).image_subresource(vk::ImageSubresourceLayers::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
             .image_extent(vk::Extent3D { width: image.width, height: image.height, depth: 1 });
         if input {
@@ -389,21 +449,47 @@ impl Pair {
             &[barrier.old_layout(transfer_layout).new_layout(handoff_layout).src_access_mask(access).dst_access_mask(any_access)]);
     }
 
-    fn ownership(&self, buffer: &Buffer, release: bool) -> vk::BufferMemoryBarrier<'static> {
+    fn ownership(&self, buffer: &Buffer, offset: u64, bytes: u64, release: bool) -> vk::BufferMemoryBarrier<'static> {
         let transfer = vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE;
         let (src, dst, src_access, dst_access) = if release {
             (self.vk.family, EXTERNAL, transfer, vk::AccessFlags::empty())
         } else {
             (EXTERNAL, self.vk.family, vk::AccessFlags::empty(), transfer)
         };
-        vk::BufferMemoryBarrier::default().buffer(buffer.buffer).size(vk::WHOLE_SIZE)
+        vk::BufferMemoryBarrier::default().buffer(buffer.buffer).offset(offset).size(bytes)
             .src_queue_family_index(src).dst_queue_family_index(dst)
             .src_access_mask(src_access).dst_access_mask(dst_access)
     }
 
+    // Registration is the only opportunity to seed the first PE64 snapshot.
+    // Map performs the device-side seed on its actual CUDA stream if this
+    // bounded copy completed. Slot zero remains reserved until the first return.
+    pub(super) unsafe fn seed_input(&mut self) -> Result<bool, i32> {
+        if self.epoch != 0 || self.seed_submitted { return Err(INVALID); }
+        let device = &self.vk.device;
+        let slot = &self.slots[0];
+        let command = slot.commands[0];
+        self.begin(command)?;
+        self.image_copy(command, self.images[0], self.input.buffer, 0, true);
+        device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[],
+            &[self.ownership(&self.input, 0, self.input_stride, true)], &[]);
+        vk_result(device.end_command_buffer(command))?;
+        let commands = [command];
+        let submit = vk::SubmitInfo::default().command_buffers(&commands);
+        vk_result(device.queue_submit(self.vk.queue, &[submit], slot.release))?;
+        self.safe_to_destroy = false;
+        self.seed_submitted = true;
+        match device.wait_for_fences(&[slot.release], true, REGISTRATION_SEED_NS) {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(error) => Err(error.as_raw()),
+        }
+    }
+
     // The PE caller holds the public DXVK submission-queue lock for this call.
-    pub(super) unsafe fn release(&mut self, epoch: u32) -> Answer {
-        self.healthy()?;
+    pub(super) unsafe fn release(&mut self, epoch: u32) -> Result<bool, i32> {
+        if self.lost() { return Ok(false); }
         if self.epoch.checked_add(1) != Some(epoch) || self.acquired != self.epoch {
             return Err(INVALID);
         }
@@ -411,30 +497,42 @@ impl Pair {
         let i = Self::slot(epoch);
         let slot = &self.slots[i];
         if slot.epoch != 0 {
-            if !slot.delivery_submitted || !vk_result(device.get_fence_status(slot.release))? ||
-                !vk_result(device.get_fence_status(slot.delivery))?
-            {
-                self.log.record("native.ring_busy", FAILED, format_args!("epoch={epoch} slot_epoch={}", slot.epoch));
-                return Err(FAILED);
+            if !slot.delivery_submitted { return Err(INVALID); }
+            if !vk_result(device.get_fence_status(slot.delivery))? {
+                self.log.record("native.ring_back_pressure", 0, format_args!("epoch={epoch} slot_epoch={}", slot.epoch));
+                if let Err(status) = device.wait_for_fences(&[slot.delivery], true, RING_WAIT_NS) {
+                    if self.lost() { return Ok(false); }
+                    return Err(status.as_raw());
+                }
+            }
+            // A synthetic abandon signal can release the fence without
+            // finishing HIP. Never reuse that epoch's input storage.
+            let worker = self.worker.as_ref().ok_or(FAILED)?;
+            if self.lost() || worker.state.completed.load(Ordering::Acquire) < slot.epoch {
+                return Ok(false);
             }
         }
         let release_fence = slot.release;
         let [copy, mark, _] = slot.commands;
+        if i == 0 { self.seed_submitted = false; }
         vk_result(device.reset_fences(&[slot.release, slot.delivery]))?;
         self.slots[i].release_submitted = false;
         self.slots[i].delivery_submitted = false;
         self.begin(copy)?;
-        self.image_copy(copy, self.images[0], self.input.buffer, true);
-        if epoch == 1 { self.image_copy(copy, self.images[1], self.output.buffer, true); }
+        let input_offset = self.input_offset(epoch);
+        let flag_offset = FLAG_OFFSET + (4 * i) as u64;
+        self.image_copy(copy, self.images[0], self.input.buffer, input_offset, true);
+        if epoch == 1 { self.image_copy(copy, self.images[1], self.output.buffer, 0, true); }
         device.cmd_pipeline_barrier(copy, vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[],
-            &[self.ownership(&self.input, true), self.ownership(&self.output, true)], &[]);
+            &[self.ownership(&self.input, input_offset, self.input_stride, true),
+              self.ownership(&self.output, 0, vk::WHOLE_SIZE, true)], &[]);
         vk_result(device.end_command_buffer(copy))?;
         self.begin(mark)?;
-        device.cmd_fill_buffer(mark, self.flag.buffer, FLAG_OFFSET, 4, epoch);
+        device.cmd_fill_buffer(mark, self.flag.buffer, flag_offset, 4, epoch);
         device.cmd_pipeline_barrier(mark, vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[],
-            &[self.ownership(&self.flag, true)], &[]);
+            &[self.ownership(&self.flag, flag_offset, 4, true)], &[]);
         vk_result(device.end_command_buffer(mark))?;
         let value = [u64::from(epoch)];
         let semaphores = [self.ready];
@@ -453,11 +551,10 @@ impl Pair {
         self.slots[i].epoch = epoch;
         self.slots[i].release_submitted = true;
         self.epoch = epoch;
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn post(&mut self, epoch: u32, token: u32, polls: Option<PollRecord>) -> Answer {
-        self.healthy()?;
         if self.epoch != epoch || self.posted.checked_add(1) != Some(epoch) || token == 0 {
             return Err(INVALID);
         }
@@ -485,38 +582,31 @@ impl Pair {
         Ok(())
     }
 
-    // Check the return on the host before submitting a dependent copy.
-    // The queue never waits on a value the HIP worker could fail to signal.
+    // Only an epoch accepted by the worker can add a queue wait.
     pub(super) unsafe fn acquire(&mut self, epoch: u32, publish: bool) -> Answer {
-        self.healthy()?;
         if self.posted != epoch || self.acquired.checked_add(1) != Some(epoch) { return Err(INVALID); }
         let i = Self::slot(epoch);
         let slot = &self.slots[i];
         if slot.epoch != epoch { return Err(INVALID); }
-        let worker = self.worker.as_ref().ok_or(FAILED)?;
         let semaphores = [self.returned];
         let values = [u64::from(epoch)];
-        let wait = self.vk.device.wait_semaphores(&vk::SemaphoreWaitInfo::default()
-            .semaphores(&semaphores).values(&values), ACQUIRE_NS);
-        if let Err(error) = wait {
-            worker.state.failed.store(true, Ordering::Release);
-            self.log.record("native.acquire_wait", error.as_raw(), format_args!("epoch={epoch}"));
-            return Err(error.as_raw());
-        }
-        self.healthy()?;
-        if worker.state.completed.load(Ordering::Acquire) != epoch { return Err(FAILED); }
         let command = slot.commands[2];
         self.begin(command)?;
         let device = &self.vk.device;
+        let input_offset = self.input_offset(epoch);
+        let flag_offset = FLAG_OFFSET + (4 * i) as u64;
+        let barriers = [self.ownership(&self.input, input_offset, self.input_stride, false),
+            self.ownership(&self.output, 0, vk::WHOLE_SIZE, false),
+            self.ownership(&self.flag, flag_offset, 4, false),
+            self.ownership(&self.input, 0, self.input_stride, false)];
+        let count = if epoch == 1 && self.seed_submitted { 4 } else { 3 };
         device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[],
-            &[self.ownership(&self.input, false), self.ownership(&self.output, false),
-              self.ownership(&self.flag, false)], &[]);
-        if publish { self.image_copy(command, self.images[1], self.output.buffer, false); }
+            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &barriers[..count], &[]);
+        if publish && !self.lost() {
+            self.image_copy(command, self.images[1], self.output.buffer, 0, false);
+        }
         vk_result(device.end_command_buffer(command))?;
         let commands = [command];
-        // Keep the device-side dependency for the ownership acquire. The host
-        // wait above has already proved this timeline value is satisfied.
         let stages = [vk::PipelineStageFlags::TRANSFER];
         let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
         let submit = vk::SubmitInfo::default().command_buffers(&commands)
@@ -533,7 +623,7 @@ impl Pair {
         let fences: Vec<_> = self.slots.iter().flat_map(|slot| [
             slot.release_submitted.then_some(slot.release),
             slot.delivery_submitted.then_some(slot.delivery),
-        ]).flatten().collect();
+        ]).flatten().chain(self.seed_submitted.then_some(self.slots[0].release)).collect();
         if !fences.is_empty() {
             vk_result(device.wait_for_fences(&fences, true, CLOSE_NS))?;
         }
@@ -580,11 +670,12 @@ mod tests {
         let delivered = AtomicU32::new(0);
 
         thread::scope(|scope| {
-            let worker = scope.spawn(|| signal_completed_return(
+            let worker = scope.spawn(|| finish_return(false,
                 || wait_for_producer(
                     || if payload.load(Ordering::Acquire) == 17 { 0 } else { PENDING },
                     || timed_out.send(()).unwrap(),
                     Duration::ZERO, Duration::from_secs(5)),
+                |_| panic!("soft watchdog must not abandon a healthy producer"),
                 || {
                     delivered.store(payload.load(Ordering::Acquire), Ordering::Release);
                     Ok(())
@@ -600,13 +691,50 @@ mod tests {
     }
 
     #[test]
-    fn expired_or_failed_producer_never_authorizes_a_copy() {
+    fn linear_colour_shapes_support_padded_rows_and_reject_other_planes() {
+        for (format, width, height, pitch, row) in [
+            (44, 640, 360, 2560, 640),
+            (109, 127, 19, 2048, 128),
+            (9, 13, 17, 256, 256),
+            (70, 65, 2, 256, 128),
+            (97, 5, 3, 256, 32),
+        ] {
+            let image = VkRelayImage { format, width, height, ..Default::default() };
+            assert_eq!(row_texels(image, pitch, pitch * height), Ok(row));
+            assert_eq!(row_texels(image, pitch, pitch * height - 1), Err(UNSUPPORTED));
+            assert_eq!(row_texels(VkRelayImage { format: 126, ..image },
+                pitch, pitch * height), Err(UNSUPPORTED));
+        }
+    }
+
+    #[test]
+    fn expired_and_failed_jobs_revoke_before_the_only_signal() {
         for status in [600, 719] {
-            let result = signal_completed_return(
+            let revoked = AtomicBool::new(false);
+            let signalled = AtomicU32::new(0);
+            let result = finish_return(false,
                 || wait_for_producer(|| status, || (), Duration::ZERO, Duration::ZERO),
-                || panic!("failed producer authorized a Vulkan copy"),
+                |error| { assert_eq!(error, status); revoked.store(true, Ordering::Release); },
+                || {
+                    assert!(revoked.load(Ordering::Acquire));
+                    assert_eq!(signalled.fetch_add(1, Ordering::Relaxed), 0);
+                    Ok(())
+                },
             );
-            assert_eq!(result, Err(status));
+            assert_eq!(result, Ok(()));
+            assert_eq!(signalled.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn loss_and_panic_still_drain_one_signal_per_job() {
+        for already_lost in [false, true] {
+            let revoked = AtomicBool::new(false);
+            assert_eq!(finish_return(already_lost,
+                || panic!("worker must contain producer failure"),
+                |_| revoked.store(true, Ordering::Release),
+                || { assert!(revoked.load(Ordering::Acquire)); Ok(()) },
+            ), Ok(()));
         }
     }
 }

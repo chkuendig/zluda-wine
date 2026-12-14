@@ -2,12 +2,13 @@
 //! Bounded Vulkan-to-HIP hand-off for shared graphics resources.
 use super::*;
 use super::graphics_memory::{Hip, ImportLog};
-use std::os::fd::AsRawFd;
+use std::{collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, Ordering}};
 
 const FLAG_SIZE: usize = 65536;
 const FLAG_OFFSET: u64 = 4096;
 const HOST_FAILURE: i32 = 999;
-const DECK_HIP_WALLCLOCK_KHZ: i32 = 10017; // HIP 7.2.4 hipDeviceAttributeWallClockRate.
+const HIP_DEVICE_ATTRIBUTE_WALL_CLOCK_RATE: i32 = 10017; // HIP 7.2.4
+const INPUT_POLL_MS: u64 = 250;
 const SOURCE: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(concat!(
     include_str!("wow64_graphics_gate.hip"), "\0").as_bytes()) };
 
@@ -113,11 +114,12 @@ unsafe fn compile(log: &ImportLog) -> Result<Vec<u8>, i32> {
         std::ptr::null(), std::ptr::null());
     checked(log, "compiler.hiprtcCreateProgram", status, format_args!(""))?;
     let result = (|| {
-        let options = [c"--offload-arch=gfx1030".as_ptr()];
-        let status = build(program, 1, options.as_ptr());
+        // With no target option, HIPRTC gets the active device's GCN target
+        // and feature flags from HIP. The caller has matched this to Vulkan.
+        let status = build(program, 0, std::ptr::null());
         if log.enabled() {
             let tail = compiler_log_tail(compiler, program);
-            log.record("compiler.hiprtcCompileProgram", status, format_args!("target=gfx1030 log_tail={tail:?}"));
+            log.record("compiler.hiprtcCompileProgram", status, format_args!("target=active_device log_tail={tail:?}"));
         }
         check(status)?;
         let mut count = 0;
@@ -148,6 +150,7 @@ enum Epoch {
 
 pub(super) const RING: usize = 8;
 const STATS_WORDS: usize = 5;
+const REVOKED_OFFSET: usize = RING * STATS_WORDS * std::mem::size_of::<u64>();
 
 struct PollStats {
     host: usize,
@@ -163,7 +166,7 @@ impl PollStats {
             hip_symbol!(log, "hipHostGetDevicePointer");
         let free: unsafe extern "C" fn(usize) -> i32 = hip_symbol!(log, "hipHostFree");
         let mut host = 0;
-        let bytes = RING * STATS_WORDS * std::mem::size_of::<u64>();
+        let bytes = REVOKED_OFFSET + std::mem::size_of::<u32>();
         check(allocate(&mut host, bytes, 2))?; // hipHostMallocMapped
         if host == 0 { return Err(HOST_FAILURE); }
         std::ptr::write_bytes(host as *mut u8, 0, bytes);
@@ -183,6 +186,7 @@ impl PollStats {
 #[derive(Clone, Copy)]
 pub(super) struct PollRecord {
     pub(super) address: usize,
+    revoked: usize,
     pub(super) epoch: u32,
     pub(super) count_only: bool,
 }
@@ -192,6 +196,11 @@ impl PollRecord {
     // The next Vulkan marker for the same slot cannot precede that observation.
     pub(super) unsafe fn read(self) -> [u64; STATS_WORDS] {
         std::ptr::read_volatile(self.address as *const [u64; STATS_WORDS])
+    }
+
+    pub(super) unsafe fn revoke(self) {
+        // hipHostMallocMapped gives CLR system-scope atomic coherence.
+        AtomicU32::from_ptr(self.revoked as *mut u32).store(1, Ordering::Release);
     }
 }
 
@@ -264,20 +273,24 @@ impl Gate {
         let mut device = -1i32;
         log.result("flag.cuCtxGetDevice", native("cuCtxGetDevice", &[mutable(&mut device)]))?;
         let mut khz = 0;
-        let status = (self.api.attribute)(&mut khz, DECK_HIP_WALLCLOCK_KHZ, device);
+        let status = (self.api.attribute)(&mut khz, HIP_DEVICE_ATTRIBUTE_WALL_CLOCK_RATE, device);
         checked(log, "flag.hipDeviceGetAttribute", status, format_args!(
-            "device={device} attribute={DECK_HIP_WALLCLOCK_KHZ} khz={khz} expected_khz=100000"))?;
-        if khz != 100000 { return Err(UNSUPPORTED); }
-        self.max_ticks = u64::try_from(khz).map_err(|_| UNSUPPORTED)? * 50;
-        static IMAGE: OnceLock<Vec<u8>> = OnceLock::new();
-        let image = if let Some(image) = IMAGE.get() {
-            image
-        } else {
-            let image = log.result("compiler.compile", compile(log))?;
-            IMAGE.get_or_init(|| image)
+            "device={device} attribute={HIP_DEVICE_ATTRIBUTE_WALL_CLOCK_RATE} khz={khz}"))?;
+        if khz <= 0 { return Err(UNSUPPORTED); }
+        self.max_ticks = (khz as u64) * INPUT_POLL_MS;
+        // HIPRTC's default architecture is device-specific. Keep separate code
+        // objects for each ordinal even when two GPUs share this process.
+        static IMAGES: Mutex<BTreeMap<i32, Vec<u8>>> = Mutex::new(BTreeMap::new());
+        let mut images = IMAGES.lock().map_err(|_| HOST_FAILURE)?;
+        let image = match images.entry(device) {
+            std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(log.result("compiler.compile", compile(log))?)
+            }
         };
         let status = (self.api.load)(&mut self.module, image.as_ptr());
-        checked(log, "compiler.hipModuleLoadData", status, format_args!("bytes={}", image.len()))?;
+        checked(log, "compiler.hipModuleLoadData", status, format_args!("bytes={} device={device}", image.len()))?;
+        drop(images);
         let status = (self.api.function)(&mut self.poll_kernel, self.module, c"poll_shared_input".as_ptr());
         checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=poll_shared_input"))?;
         let status = (self.api.function)(&mut self.copy_kernel, self.module, c"copy_shared_input".as_ptr());
@@ -302,9 +315,11 @@ impl Gate {
         checked(log, "flag.hipPointerGetAttributes", status, format_args!(
             "device={} expected={device} pointer_matches={}", attributes.device,
             attributes.device_pointer == flag_word))?;
-        // The external-buffer view may have a null SVM base in pinned CLR.
+        // Pinned CLR's external-buffer view may have a null SVM base and
+        // reports ordinal zero even for another GPU. The import device was
+        // already verified against Vulkan by PCI identity before import.
         if bytes != FLAG_SIZE || (base != 0 && base != self.flag) ||
-            attributes.device != device || attributes.device_pointer != flag_word
+            attributes.device_pointer != flag_word
         {
             return Err(UNSUPPORTED);
         }
@@ -312,6 +327,11 @@ impl Gate {
         log.result("flag.cuMemsetD8_v2", native("cuMemsetD8_v2", &[self.completion, 0, 4]))?;
         self.polls = Some(PollStats::allocate(log)?);
         Ok(())
+    }
+
+    pub(super) unsafe fn seed_on(&self, source: u64, stream: u64) -> Answer {
+        if self.snapshot == 0 { return Err(INVALID); }
+        native("cuMemcpyDtoDAsync_v2", &[self.snapshot, source, self.bytes as u64, stream])
     }
 
     pub(super) fn active(&self) -> bool { self.epoch != Epoch::Idle }
@@ -336,7 +356,7 @@ impl Gate {
 
     pub(super) unsafe fn enqueue_on(&mut self, source: u64, stream: usize) -> Answer {
         let Epoch::Armed(epoch, true) = self.epoch else { return Err(INVALID); };
-        let flag = self.flag + FLAG_OFFSET;
+        let flag = self.flag + FLAG_OFFSET + (4 * (epoch as usize % RING)) as u64;
         let words = (self.bytes / 4) as u32;
         let polls = self.polls.as_ref().ok_or(HOST_FAILURE)?;
         let stats = polls.device + PollStats::offset(epoch) as u64;
@@ -387,7 +407,9 @@ impl Gate {
         };
         if self.publish_kernel == 0 || !ready { return Err(INVALID); }
         let words = (self.bytes / 4) as u32;
-        let args = [self.completion, u64::from(epoch), source, output, u64::from(words)];
+        let polls = self.polls.as_ref().ok_or(HOST_FAILURE)?;
+        let revoked = polls.device + REVOKED_OFFSET as u64;
+        let args = [self.completion, u64::from(epoch), source, output, u64::from(words), revoked];
         let mut pointers = args.each_ref().map(|arg| std::ptr::from_ref(arg).cast_mut().cast::<c_void>());
         check((self.api.launch)(self.publish_kernel, words.div_ceil(256), 1, 1, 256, 1, 1, 0, stream,
             pointers.as_mut_ptr(), std::ptr::null_mut()))?;
@@ -404,7 +426,7 @@ impl Gate {
 
     pub(super) fn poll_record(&self, epoch: u32, count_only: bool) -> Option<PollRecord> {
         self.polls.as_ref().map(|polls| PollRecord {
-            address: polls.host + PollStats::offset(epoch), epoch,
+            address: polls.host + PollStats::offset(epoch), revoked: polls.host + REVOKED_OFFSET, epoch,
             count_only,
         })
     }

@@ -201,9 +201,6 @@ impl State {
                 let device = self.translate(a[2], span as u32)?;
                 let texture = self.handles[h].native as u64;
                 native("cuTexRefSetAddress2D_v3", &[texture, address(&d), device, a[3] as u64])?;
-                for alias in &mut self.context_mut().graphics_memory {
-                    alias.note_gated_binding(a[2], a[3], row, span)?;
-                }
                 Ok(())
             }
             C32_TEX_FORMAT | C32_TEX_FLAGS | C32_TEX_ADDRESS | C32_TEX_FILTER | C32_TEX_ADDRESS_MODE | C32_TEX_MIPMAP => {
