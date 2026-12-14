@@ -15,7 +15,7 @@ mod shared {
     pub(super) struct Resource;
     impl Resource {
         pub(super) unsafe fn open(_: &super::Resource) -> Result<Self, CUerror> { Ok(Self) }
-        pub(super) unsafe fn close(&self) -> CUresult { Ok(()) }
+        pub(super) unsafe fn close(&self) -> Result<bool, CUerror> { Ok(false) }
     }
     pub(super) fn oracle() -> bool { false }
     pub(super) unsafe fn registration_refused(_: &super::Resource, _: CUerror) {}
@@ -159,10 +159,16 @@ unsafe fn resource(handle:CUgraphicsResource,operation:u32,out:*mut c_void,a:u32
             2=>{if t.mapped{return Err(CUerror::ALREADY_MAPPED);}if a>2{return Err(CUerror::INVALID_VALUE);}t.flags=a;},
             3=>return Err(CUerror::NOT_SUPPORTED),
             4=>{if t.mapped && !t.poisoned{return Err(CUerror::ALREADY_MAPPED);}
-                if let Some(shared) = &t.shared { shared.close()?; t.shared = None; }
-                raw("cuArrayDestroy",&[t.array as u64])?;
+                let lost = match &t.shared { Some(shared) => shared.close()?, None => false };
+                if !lost {
+                    t.shared = None;
+                    raw("cuArrayDestroy",&[t.array as u64])?;
+                }
                 {let mut s=REGISTRY.lock();let mut p=&mut s.head as *mut usize;while *p!=node as usize{p=&mut (*(*p as *mut Node)).next;}*p=(*node).next;}
-                cleanup(t);std::alloc::dealloc(node.cast(),std::alloc::Layout::new::<Node>());
+                if !lost {
+                    cleanup(t);
+                    std::alloc::dealloc(node.cast(),std::alloc::Layout::new::<Node>());
+                }
             },_=>return Err(CUerror::INVALID_VALUE),
         }Ok(())})())
 }

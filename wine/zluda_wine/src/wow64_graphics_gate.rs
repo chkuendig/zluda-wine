@@ -2,9 +2,8 @@
 //! Bounded Vulkan-to-HIP hand-off for shared graphics resources.
 use super::*;
 use super::graphics_memory::{Hip, ImportLog};
-use std::{collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, Ordering}};
+use std::{collections::BTreeMap, os::fd::{AsRawFd, OwnedFd}, sync::atomic::{AtomicU32, Ordering}};
 
-const FLAG_SIZE: usize = 65536;
 const FLAG_OFFSET: u64 = 4096;
 const HOST_FAILURE: i32 = 999;
 const HIP_DEVICE_ATTRIBUTE_WALL_CLOCK_RATE: i32 = 10017; // HIP 7.2.4
@@ -241,7 +240,7 @@ pub(super) struct Gate {
 
 impl Gate {
     pub(super) unsafe fn import(
-        fd: &impl AsRawFd, destination: u64, hip: Hip, bytes: usize, writable_input: bool, seed_from_destination: bool,
+        fd: &(OwnedFd, u64), destination: u64, hip: Hip, bytes: usize, writable_input: bool, seed_from_destination: bool,
         publication: bool, log: &ImportLog,
     ) -> Result<Self, i32> {
         let mut this = Self {
@@ -269,7 +268,7 @@ impl Gate {
         Ok(this)
     }
 
-    unsafe fn init(&mut self, fd: &impl AsRawFd, publication: bool, log: &ImportLog) -> Answer {
+    unsafe fn init(&mut self, fd: &(OwnedFd, u64), publication: bool, log: &ImportLog) -> Answer {
         let mut device = -1i32;
         log.result("flag.cuCtxGetDevice", native("cuCtxGetDevice", &[mutable(&mut device)]))?;
         let mut khz = 0;
@@ -300,7 +299,7 @@ impl Gate {
             checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=publish_shared_output"))?;
         }
 
-        (self.handle, self.flag) = self.hip.import_external(fd.as_raw_fd(), FLAG_SIZE as u64, "flag", log)?;
+        (self.handle, self.flag) = self.hip.import_external(fd.0.as_raw_fd(), fd.1, "flag", log)?;
         if self.flag % std::mem::align_of::<u32>() as u64 != 0 {
             return Err(UNSUPPORTED);
         }
@@ -318,7 +317,7 @@ impl Gate {
         // Pinned CLR's external-buffer view may have a null SVM base and
         // reports ordinal zero even for another GPU. The import device was
         // already verified against Vulkan by PCI identity before import.
-        if bytes != FLAG_SIZE || (base != 0 && base != self.flag) ||
+        if bytes as u64 != fd.1 || (base != 0 && base != self.flag) ||
             attributes.device_pointer != flag_word
         {
             return Err(UNSUPPORTED);

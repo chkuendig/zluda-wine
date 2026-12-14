@@ -108,7 +108,7 @@ impl Resource {
         // checked the public descriptor and those transfer usages.
         let bytes = usize::try_from(u64::from(image.width) * u64::from(image.height))
             .ok().and_then(|pixels| pixels.checked_mul(16))
-            .filter(|bytes| (16..=16 * 1024 * 1024).contains(bytes)).ok_or(INVALID)?;
+            .filter(|&bytes| bytes >= 16 && u32::try_from(bytes / 4).is_ok()).ok_or(INVALID)?;
         if image.format != 109 || image.image() == 0 || image.layout == 0 || request.array == 0 {
             return Err(UNSUPPORTED);
         }
@@ -116,7 +116,7 @@ impl Resource {
         let log = ImportLog::open();
         let hip = Hip::load(&log)?;
         let extent = (bytes as u64).div_ceil(65536) * 65536;
-        let (pair, [input, output, flag], pci) = Pair::new(&request.client, [image; 2], extent, image.width)?;
+        let (pair, [(input, input_size), (output, output_size), flag], pci) = Pair::new(&request.client, [image; 2], extent, image.width)?;
         hip.verify_device(pci, Some(&log))?;
         let mut resource = Self { pair, hip, gate:None, input:(0,0), output:(0,0), context,
             scratch:0, array:request.array, width:image.width, height:image.height, epoch:0, stream:None,
@@ -124,8 +124,8 @@ impl Resource {
             oracle:graphics_oracle(), log };
         let result = (|| {
             native("cuMemAlloc_v2", &[mutable(&mut resource.scratch), bytes as u64])?;
-            resource.input = hip.import_external(input.as_raw_fd(), extent * super::graphics_gate::RING as u64, "payload", &resource.log)?;
-            resource.output = hip.import_external(output.as_raw_fd(), extent, "output", &resource.log)?;
+            resource.input = hip.import_external(input.as_raw_fd(), input_size, "payload", &resource.log)?;
+            resource.output = hip.import_external(output.as_raw_fd(), output_size, "output", &resource.log)?;
             resource.gate = Some(Gate::import(&flag, resource.scratch, hip, bytes, true, false, true, &resource.log)?);
             Ok(())
         })();
@@ -308,7 +308,15 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
         relay::RETURN => resource.return_epoch(a, b != 0).map(|token| call.args[4] = u64::from(token)),
         relay::ACQUIRE => resource.pair.acquire(resource.epoch, a != 0),
         relay::COMPARE_OUTPUT => resource.compare(a),
-        relay::CLOSE => resource.close(),
+        relay::CLOSE => {
+            if resource.pair.lost() {
+                resource.pair.quarantine();
+                call.args[2] = 1;
+                Ok(())
+            } else {
+                resource.close()
+            }
+        }
         _ => Err(INVALID),
     };
     if resource.oracle || result.is_err() {

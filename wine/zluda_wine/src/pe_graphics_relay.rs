@@ -32,8 +32,8 @@ impl Resource {
         Ok(resource)
     }
 
-    pub(super) unsafe fn close(&self) -> CUresult {
-        call(relay::CLOSE,self.id,0,0).map(|_| ())
+    pub(super) unsafe fn close(&self) -> Result<bool, CUerror> {
+        call(relay::CLOSE,self.id,0,0).map(|reply| reply.args[2] == 1)
     }
 }
 

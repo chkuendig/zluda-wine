@@ -383,6 +383,10 @@ impl State {
                 let polls = alias.gate.as_ref().and_then(|gate| gate.poll_record(epoch, !graphics_oracle()));
                 pair.post(epoch, args[3], polls)
             }
+            NATIVE_VK_LOST if args[2] != 0 => {
+                write32(args[2], u32::from(pair.lost()));
+                Ok(())
+            }
             NATIVE_VK_ACQUIRE if alias.suspended => Ok(()),
             NATIVE_VK_ACQUIRE => pair.acquire(epoch, args[3] != 0),
             NATIVE_VK_CHECK if graphics_oracle() => pair.check(epoch, args[3]),
@@ -409,14 +413,14 @@ impl State {
         }
         aliases.try_reserve(1).map_err(|_| OOM)?;
         let log = ImportLog::open();
-        let (pair, [input, output, flag], pci) = log.result("native.prepare",
+        let (pair, [(input, input_size), (output, output_size), flag], pci) = log.result("native.prepare",
             native_vk::Pair::new(&request.client.map(u64::from), request.images, extent, row_texels))?;
         let row_bytes = request.images[0].width * (request.pitch / row_texels);
-        let mut alias = Alias::import(input, offset, pci, bytes, extent * super::graphics_gate::RING as u64,
+        let mut alias = Alias::import(input, offset, pci, bytes, input_size,
             request.pitch, row_bytes, &log)?;
         let result = (|| {
             alias.gate = Some(Gate::import(&flag, destination, alias.hip, bytes, read_write, true, true, &log)?);
-            let (imported, mapped) = alias.hip.import_external(output.as_raw_fd(), extent, "output", &log)?;
+            let (imported, mapped) = alias.hip.import_external(output.as_raw_fd(), output_size, "output", &log)?;
             alias.output = Some(Output { offset: request.output_offset, imported, mapped });
             Ok(())
         })();
@@ -468,7 +472,11 @@ impl State {
                 Ok(())
             }
             C32_GRAPHICS_CLOSE => {
-                alias.close()?;
+                if let Some(pair) = alias.native_vk.as_mut().filter(|pair| pair.lost()) {
+                    pair.quarantine();
+                } else {
+                    alias.close()?;
+                }
                 context.graphics_memory.swap_remove(index);
                 Ok(())
             }

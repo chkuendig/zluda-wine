@@ -639,16 +639,28 @@ unsafe fn set_flags(resource:usize,flags:u32)->Answer{
 }
 unsafe fn unregister(resource:usize)->Answer{
     let _lease=Lease::acquire()?;let ctx=current()?;let r=find(resource,ctx)?;
-    if (*r).mapped && !(*r).poisoned{return Err(ALREADY_MAPPED);}let on=crate::interop::timing();let start=now_us();
-    cuda(C32_CTX_SYNC,&[])?;
-    if on{timing::sync(timing::batch(),start);}
+    let mut lost = 0;
     if (*r).shared.is_some() {
-        cuda(C32_GRAPHICS_CLOSE, &[(*r).device])?;
-        (*r).shared = None;
+        cuda(C32_NATIVE_VK_PAIR, &[(*r).device, NATIVE_VK_LOST, pointer(&mut lost)])?;
     }
-    cuda(C32_FREE,&[(*r).allocation])?;
+    if lost != 0 {
+        cuda(C32_GRAPHICS_CLOSE, &[(*r).device])?;
+    } else {
+        if (*r).mapped && !(*r).poisoned { return Err(ALREADY_MAPPED); }
+        let on=crate::interop::timing();let start=now_us();
+        cuda(C32_CTX_SYNC,&[])?;
+        if on{timing::sync(timing::batch(),start);}
+        if (*r).shared.is_some() {
+            cuda(C32_GRAPHICS_CLOSE, &[(*r).device])?;
+            (*r).shared = None;
+        }
+        cuda(C32_FREE,&[(*r).allocation])?;
+    }
     let removed={let mut s=REGISTRY.lock();let i=s.resources.iter().position(|p|std::ptr::eq(&**p,r)).ok_or(INVALID_HANDLE)?;s.resources.swap_remove(i)};
-    drop(removed);Ok(())
+    // A lost epoch may still be in HIP; retaining its COM and CUDA storage
+    // until process exit lets a new registration proceed without a host wait.
+    if lost != 0 { std::mem::forget(removed); }
+    Ok(())
 }
 pub(super) unsafe fn destroyed(ctx:u32){let Ok(_lease)=Lease::acquire()else{return;};
     let (resources,bindings)={let mut s=REGISTRY.lock();let mut r=Vec::new();let mut b=Vec::new();

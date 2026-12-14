@@ -132,7 +132,7 @@ impl NativeDevice {
     }
 
     unsafe fn shared(&self, bytes: u64, zero_flag: bool, buffer: &mut Buffer, log: &ImportLog)
-        -> Result<OwnedFd, i32>
+        -> Result<(OwnedFd, u64), i32>
     {
         let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         let mut external_properties = vk::ExternalBufferProperties::default();
@@ -150,7 +150,6 @@ impl NativeDevice {
             .sharing_mode(vk::SharingMode::EXCLUSIVE).push_next(&mut external);
         buffer.buffer = vk_result(self.device.create_buffer(&info, None))?;
         let required = self.device.get_buffer_memory_requirements(buffer.buffer);
-        if required.size != bytes { return Err(UNSUPPORTED); }
         let memory = self.instance.get_physical_device_memory_properties(self.physical);
         let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
@@ -160,7 +159,7 @@ impl NativeDevice {
         let index = choose(required_flags | local).or_else(|| choose(required_flags)).ok_or(UNSUPPORTED)?;
         let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(OPAQUE_FD);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer.buffer);
-        let allocation = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(index)
+        let allocation = vk::MemoryAllocateInfo::default().allocation_size(required.size).memory_type_index(index)
             .push_next(&mut export).push_next(&mut dedicated);
         buffer.memory = vk_result(self.device.allocate_memory(&allocation, None))?;
         vk_result(self.device.bind_buffer_memory(buffer.buffer, buffer.memory, 0))?;
@@ -173,9 +172,9 @@ impl NativeDevice {
         let fd = vk_result(fd_api.get_memory_fd(&vk::MemoryGetFdInfoKHR::default()
             .memory(buffer.memory).handle_type(OPAQUE_FD)))?;
         if fd < 0 { return Err(FAILED); }
-        log.record("native.export", 0, format_args!("bytes={bytes} memory_type={index} bits={:x}",
-            required.memory_type_bits));
-        Ok(OwnedFd::from_raw_fd(fd))
+        log.record("native.export", 0, format_args!("bytes={bytes} allocation_bytes={} memory_type={index} bits={:x}",
+            required.size, required.memory_type_bits));
+        Ok((OwnedFd::from_raw_fd(fd), required.size))
     }
 }
 
@@ -433,7 +432,7 @@ pub(super) fn row_texels(image: VkRelayImage, pitch: u32, bytes: u32) -> Result<
 
 impl Pair {
     pub(super) unsafe fn new(client: &[u64; 6], images: [VkRelayImage; 2], extent: u64, row_texels: u32)
-        -> Result<(Self, [OwnedFd; 3], u32), i32>
+        -> Result<(Self, [(OwnedFd, u64); 3], u32), i32>
     {
         let log = ImportLog::open();
         let vk = NativeDevice::load(client, &log)?;
@@ -472,6 +471,15 @@ impl Pair {
 
     pub(super) fn lost(&self) -> bool {
         self.worker.as_ref().is_some_and(|worker| worker.state.failed.load(Ordering::Acquire))
+    }
+
+    pub(super) fn quarantine(&mut self) {
+        // The worker may still drain accepted jobs. Keep raw GPU objects alive,
+        // but let the worker exit after the last accepted token is handled.
+        self.safe_to_destroy = false;
+        if let Some(worker) = &mut self.worker {
+            worker.send.take();
+        }
     }
 
     fn healthy(&self) -> Answer {

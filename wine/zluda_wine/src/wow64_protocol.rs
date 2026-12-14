@@ -51,6 +51,7 @@ pub const NATIVE_VK_ACQUIRE: u32 = 3;
 pub const NATIVE_VK_CHECK: u32 = 4;
 pub const NATIVE_VK_BEGIN_BATCH: u32 = 5;
 pub const NATIVE_VK_END_BATCH: u32 = 6;
+pub const NATIVE_VK_LOST: u32 = 7;
 
 // Handles in this request belong to Wine's PE API. The Unix query unwraps
 // only dispatchable objects. VkImage is an unwrapped 64-bit handle on Wine.
