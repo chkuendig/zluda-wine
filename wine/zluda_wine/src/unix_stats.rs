@@ -10,14 +10,19 @@
 //! unreadable address is skipped instead of faulting. Not for timed runs.
 //!
 //! Coverage: direct kernel launches, copies, mapped graphics resources and the
-//! memory the game allocated and has not yet freed through the API. A free
+//! memory the game allocated and has not yet freed through the API. For the
+//! D3D10 and D3D11 resources that the bridge shares with CUDA itself, each
+//! release that Vulkan accepted counts one map, and `InteropBytes` the image
+//! bytes copied on the GPU between the game's image and the shared buffer.
+//! `MarkerMisses` and `ReturnFailures` count per-resource hand-offs whose
+//! readiness marker was missed or invalid, or whose return failed. A free
 //! that reports an error is treated as released: the backend can release the
 //! storage before it reports a cleanup error. `ReadFailures` counts caller
 //! memory that could not be read (unreadable, or the syscall was refused);
 //! when it is non-zero, copy and memory totals that need such reads are partial. Not
 //! covered: graph launches and stream capture, memory released implicitly by
-//! context teardown, v1 2D/3D copy descriptors and v1 arrays, and the D3D10
-//! and D3D11 interop paths that the bridge implements itself.
+//! context teardown, v1 2D/3D copy descriptors and v1 arrays, and the shared
+//! buffers the bridge allocates for graphics resources.
 use crate::unixlib::{self, Call};
 use std::{collections::HashMap, ffi::{c_char, c_void, CStr}, sync::{Mutex, OnceLock,
     atomic::{fence, AtomicPtr, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}}}};
@@ -41,8 +46,11 @@ pub enum Counter {
     ArrayBytes,
     Pe32DeviceBytes,
     ReadFailures,
+    InteropBytes,
+    MarkerMisses,
+    ReturnFailures,
 }
-pub const COUNTERS: usize = 11;
+pub const COUNTERS: usize = 14;
 
 #[repr(C)]
 pub struct Block {
@@ -385,6 +393,37 @@ pub fn record_wow64(op: u32, a: &[u32; 16], success: bool, pool_bytes: impl FnOn
         C32_HOST_UNREGISTER => { take(Kind::HostRegistration, a[0].into()); }
         _ => {}
     }
+}
+
+/// Shared D3D10/D3D11 resources mapped and image bytes copied on the GPU.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Interop {
+    pub maps: u64,
+    pub bytes: u64,
+}
+
+impl Interop {
+    pub fn add(&mut self, other: Self) {
+        self.maps += other.maps;
+        self.bytes += other.bytes;
+    }
+}
+
+/// Call only after Vulkan accepted the commands that do this work.
+pub fn record_interop(interop: Interop) {
+    if !enabled() { return; }
+    add(Counter::MappedResources, interop.maps);
+    add(Counter::InteropBytes, interop.bytes);
+}
+
+/// A resource hand-off whose readiness marker was missed or invalid.
+pub fn record_marker_miss() {
+    if enabled() { add(Counter::MarkerMisses, 1); }
+}
+
+/// A resource hand-off whose return failed.
+pub fn record_return_failure() {
+    if enabled() { add(Counter::ReturnFailures, 1); }
 }
 
 #[cfg(test)] #[path = "../tests/stats.rs"] mod tests;

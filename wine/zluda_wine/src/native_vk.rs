@@ -2,6 +2,7 @@
 //! Shared staging and submissions on DXVK’s graphics queue.
 use super::{graphics_memory::{abandon_return, wait_native_return, ImportLog}, graphics_gate::{PollRecord, RING}, *};
 use ash::{vk::{self, Handle}, Device, Instance};
+use crate::unix_stats::{record_interop, Interop};
 use std::{
     cell::RefCell,
     io::Write,
@@ -216,6 +217,7 @@ struct QueueBatch {
     device: Device,
     queue: vk::Queue,
     commands: Vec<Submission>,
+    interop: Interop,
 }
 
 thread_local! {
@@ -233,23 +235,43 @@ pub(super) fn begin_batch() -> Answer {
 pub(super) unsafe fn end_batch() -> Answer {
     let batch = QUEUE_BATCH.with_borrow_mut(Option::take).ok_or(INVALID)?;
     if let Some(batch) = batch {
-        submit_queue(&batch.device, batch.queue, &batch.commands)?;
+        submit_counted(batch.interop, || submit_queue(&batch.device, batch.queue, &batch.commands),
+            record_interop)?;
     }
     Ok(())
 }
 
-unsafe fn queue_commands<const N: usize>(vk: &NativeDevice, commands: [Submission; N]) -> Answer {
+// Recording counters travel with their commands and count only once Vulkan
+// has accepted them.
+fn submit_counted(interop: Interop, submit: impl FnOnce() -> Answer, record: impl FnOnce(Interop)) -> Answer {
+    submit()?;
+    record(interop);
+    Ok(())
+}
+
+unsafe fn queue_commands<const N: usize>(vk: &NativeDevice, commands: [Submission; N], interop: Interop) -> Answer {
     QUEUE_BATCH.with_borrow_mut(|batch| match batch {
-        None => submit_queue(&vk.device, vk.queue, &commands),
+        None => submit_counted(interop, || submit_queue(&vk.device, vk.queue, &commands), record_interop),
         Some(active) => {
             let batch = active.get_or_insert_with(|| QueueBatch {
-                device: vk.device.clone(), queue: vk.queue, commands: Vec::new(),
+                device: vk.device.clone(), queue: vk.queue, commands: Vec::new(), interop: Interop::default(),
             });
             if batch.queue != vk.queue || batch.device.handle() != vk.device.handle() { return Err(INVALID); }
             batch.commands.extend(commands);
+            batch.interop.add(interop);
             Ok(())
         }
     })
+}
+
+// One map per accepted release: the input image, and on the first epoch also
+// the output image. A publishing acquire copies the output image back.
+fn release_interop(epoch: u32, image_bytes: u64) -> Interop {
+    Interop { maps: 1, bytes: if epoch == 1 { 2 * image_bytes } else { image_bytes } }
+}
+
+fn acquire_interop(published: bool, image_bytes: u64) -> Interop {
+    Interop { maps: 0, bytes: if published { image_bytes } else { 0 } }
 }
 
 unsafe fn submit_queue(device: &Device, queue: vk::Queue, commands: &[Submission]) -> Answer {
@@ -424,6 +446,7 @@ pub(super) struct Pair {
     slots: [Slot; RING],
     images: [VkRelayImage; 2],
     row_texels: u32,
+    image_bytes: u64,
     worker: Option<Worker>,
     epoch: u32,
     posted: u32,
@@ -456,6 +479,12 @@ pub(super) fn row_texels(image: VkRelayImage, pitch: u32, bytes: u32) -> Result<
     Ok(pitch / pixel)
 }
 
+// Bytes one image copy moves; both callers accept only colour formats.
+fn image_bytes(image: VkRelayImage, extent: u64) -> u64 {
+    colour_pixel_bytes(vk::Format::from_raw(image.format as i32)).map_or(extent,
+        |pixel| u64::from(image.width) * u64::from(image.height) * u64::from(pixel))
+}
+
 impl Pair {
     pub(super) unsafe fn new(client: &[u64; 6], images: [VkRelayImage; 2], extent: u64, row_texels: u32)
         -> Result<(Self, [(OwnedFd, u64); 3], u32), i32>
@@ -463,10 +492,11 @@ impl Pair {
         let log = ImportLog::open();
         let vk = NativeDevice::load(client, &log)?;
         let pci = vk.pci;
+        let image_bytes = image_bytes(images[0], extent);
         let mut pair = Self { vk, input: Buffer::default(), input_stride: extent, output: Buffer::default(),
             flag: Buffer::default(), ready: vk::Semaphore::null(), returned: vk::Semaphore::null(),
             released: vk::Semaphore::null(), delivered: vk::Semaphore::null(), seed_fence: vk::Fence::null(),
-            commands: vk::CommandPool::null(), slots: Default::default(), images, row_texels,
+            commands: vk::CommandPool::null(), slots: Default::default(), images, row_texels, image_bytes,
             worker: None, epoch: 0, posted: 0, acquired: 0, safe_to_destroy: true, seed_submitted: false, log };
         // Do not let a queued release overwrite the input of an abandoned
         // epoch. Retain each slot until its ordinary delivery fence finishes.
@@ -584,7 +614,9 @@ impl Pair {
         vk_result(device.end_command_buffer(command))?;
         let commands = [command];
         let submit = vk::SubmitInfo::default().command_buffers(&commands);
-        vk_result(device.queue_submit(self.vk.queue, &[submit], self.seed_fence))?;
+        // The copy may still run after a fence timeout below, so it counts once submitted.
+        submit_counted(Interop { maps: 0, bytes: self.image_bytes },
+            || vk_result(device.queue_submit(self.vk.queue, &[submit], self.seed_fence)), record_interop)?;
         self.safe_to_destroy = false;
         self.seed_submitted = true;
         match device.wait_for_fences(&[self.seed_fence], true, REGISTRATION_SEED_NS) {
@@ -653,7 +685,7 @@ impl Pair {
         queue_commands(&self.vk, [
             Submission::new(copy, None, Some((self.ready, value))),
             Submission::new(mark, Some((self.ready, value)), Some((self.released, value))),
-        ])?;
+        ], release_interop(epoch, self.image_bytes))?;
         self.slots[i].epoch = epoch;
         self.epoch = epoch;
         Ok(true)
@@ -715,13 +747,14 @@ impl Pair {
         let count = if epoch == 1 && self.seed_submitted { 4 } else { 3 };
         device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TOP_OF_PIPE,
             vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &barriers[..count], &[]);
-        if publish && !self.lost() {
+        let published = publish && !self.lost();
+        if published {
             self.image_copy(command, self.images[1], self.output.buffer, 0, false);
         }
         vk_result(device.end_command_buffer(command))?;
         let value = u64::from(epoch);
         queue_commands(&self.vk, [Submission::new(command, Some((self.returned, value)),
-            Some((self.delivered, value)))])?;
+            Some((self.delivered, value)))], acquire_interop(published, self.image_bytes))?;
         self.slots[i].delivery_submitted = true;
         self.acquired = epoch;
         Ok(())
@@ -768,6 +801,32 @@ mod tests {
     use super::*;
     use super::super::graphics_memory::wait_for_producer;
     use std::time::Duration;
+
+    #[test]
+    fn interop_counts_only_accepted_submissions() {
+        let recorded = std::cell::RefCell::new(Vec::new());
+        let record = |interop| recorded.borrow_mut().push(interop);
+        // A batch of two resources: a first release, a later one and a
+        // publishing return, staged and then rejected or accepted whole.
+        let mut staged = Interop::default();
+        staged.add(release_interop(1, 100));
+        staged.add(release_interop(2, 50));
+        staged.add(acquire_interop(true, 50));
+        staged.add(acquire_interop(false, 100));
+        assert_eq!(staged, Interop { maps: 2, bytes: 200 + 50 + 50 });
+        assert_eq!(submit_counted(staged, || Err(FAILED), record), Err(FAILED));
+        assert!(recorded.borrow().is_empty());
+        assert_eq!(submit_counted(staged, || Ok(()), record), Ok(()));
+        assert_eq!(*recorded.borrow(), [staged]);
+    }
+
+    #[test]
+    fn image_bytes_count_texels_not_the_padded_extent() {
+        let image = |format, width, height| VkRelayImage { handle: [1, 0], layout: 1, format, width, height };
+        assert_eq!(image_bytes(image(109, 640, 360), 4 << 20), 640 * 360 * 16); // RGBA32F
+        assert_eq!(image_bytes(image(37, 1280, 720), 4 << 20), 1280 * 720 * 4); // RGBA8
+        assert_eq!(image_bytes(image(0, 8, 8), 65536), 65536);
+    }
 
     // The no-oracle worker runs this path after Vulkan has queued its wait.
     // Completing the fake producer is deliberately held past the soft limit.

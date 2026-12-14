@@ -109,6 +109,9 @@ fn counters_are_off_unless_set_to_one_and_never_add_backend_calls() {
 fn stats_off_child() { unsafe {
     workload();
     record_wow64(crate::wow64_protocol::C32_LAUNCH, &[0; 16], true, || unreachable!());
+    record_interop(Interop { maps: 1, bytes: 4096 });
+    record_marker_miss();
+    record_return_failure();
     assert!(!enabled());
     assert!(BLOCK.load(Acquire).is_null());
     assert!(memfds().is_empty());
@@ -173,15 +176,22 @@ fn stats_on_child() { unsafe {
     assert_eq!(value_of(Counter::ArrayBytes), 2048);
     assert_eq!(take(Kind::Array, 0xa000), Some(2048));
 
+    // Shared D3D10/D3D11 resources: an accepted batch with one map and its
+    // image copies, then one marker miss and one failed return.
+    record_interop(Interop { maps: 1, bytes: 3 * 1024 });
+    record_marker_miss();
+    record_return_failure();
+
     // Unreadable caller memory is reported, so that a reader can mark the
     // affected totals as partial.
     assert_eq!(value_of(Counter::ReadFailures), 1);
 
     let expected = [
-        (Counter::Kernels, 4), (Counter::MappedResources, 3), (Counter::HostToDevice, 1000 + 256),
+        (Counter::Kernels, 4), (Counter::MappedResources, 4), (Counter::HostToDevice, 1000 + 256),
         (Counter::DeviceToHost, 300), (Counter::DeviceToDevice, 0), (Counter::UnknownCopy, 0),
         (Counter::DeviceBytes, 0), (Counter::HostBytes, 0), (Counter::ArrayBytes, 0), (Counter::Pe32DeviceBytes, 128),
-        (Counter::ReadFailures, 1),
+        (Counter::ReadFailures, 1), (Counter::InteropBytes, 3072), (Counter::MarkerMisses, 1),
+        (Counter::ReturnFailures, 1),
     ];
     // Read the block the way an outside reader does: through /proc.
     let files = memfds();

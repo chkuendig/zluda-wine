@@ -149,15 +149,21 @@ CUDA requests in a 4 KiB anonymous memfd named `zluda-wine-stats`, which a
 reader can open through `/proc/<pid>/fd`. The totals cover direct kernel
 launches, copied bytes by direction, mapped graphics resources, and tracked
 allocation bytes: device, pinned host and array memory allocated through the
-API. For 64-bit games any free, unregister or destroy attempt retires its
-entry, also when it reports an error, so the memory figure is an estimate that
-can read low. For 32-bit games the device figure is the sum of the live ranges
-in the bridge's per-context pool, and host registrations leave the figure only
-when the unregister succeeds.
-Graph launches, memory released by context teardown and the bridge's own
-D3D10/D3D11 interop paths are not covered. A non-zero read-failure count marks
-the copy and memory totals as partial. The memfd has no path and ends with
-the last process that holds it. Do not set the variable for timed runs.
+API. For the D3D10 and D3D11 resources that the bridge shares with CUDA, each
+release that Vulkan accepted counts one map, and separate totals count the
+image bytes the bridge copies on the GPU, per-resource hand-offs whose
+readiness marker was missed or invalid, and per-resource returns that failed.
+For 64-bit games any free, unregister or destroy attempt retires its entry,
+also when it reports an error, so the memory figure is an estimate that can
+read low. For 32-bit games the device figure is the sum of the live ranges in
+the bridge's per-context pool, and host registrations leave the figure only
+when the unregister succeeds. Graph launches, memory released by context
+teardown and the shared buffers the bridge allocates for graphics resources
+are not covered. A 32-bit game's host-copy fallback for D3D10 resources is
+counted as ordinary copies, and its maps are not counted. A non-zero
+read-failure count marks the copy and memory totals as partial. The memfd has
+no path and ends with the last process that holds it. Do not set the variable
+for timed runs.
 
 GPU PhysX also needs patched dxvk-nvapi, `DXVK_NVAPI_ALLOW_OTHER_DRIVERS=1`
 and `DXVK_ENABLE_NVAPI=1`; see [Notes](#notes).

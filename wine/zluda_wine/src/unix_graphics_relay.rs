@@ -53,6 +53,7 @@ static TIMING: Mutex<Timing> = Mutex::new(Timing { uploads: 0, deliveries: 0, la
 pub(super) fn record_poll(matched: bool, elapsed_ticks: u64) {
     let counter = if matched { &POLL_MATCHED } else { &POLL_MISSED };
     counter.fetch_add(1, Ordering::Relaxed);
+    if !matched { crate::unix_stats::record_marker_miss(); }
     if matched { POLL_MAX_MATCHED_TICKS.fetch_max(elapsed_ticks, Ordering::Relaxed); }
 }
 
@@ -63,6 +64,7 @@ pub(super) fn record_return_watchdog() {
 pub(super) fn record_return(completed: bool) {
     let counter = if completed { &RETURN_COMPLETED } else { &RETURN_ABANDONED };
     counter.fetch_add(1, Ordering::Relaxed);
+    if !completed { crate::unix_stats::record_return_failure(); }
 }
 
 pub(super) fn poll_totals() -> (u64, u64) {
