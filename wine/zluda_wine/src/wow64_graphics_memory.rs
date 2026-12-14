@@ -355,6 +355,11 @@ impl State {
         self.prepare()?;
         self.current_context()?;
         let offset = args[0];
+        match args[1] {
+            NATIVE_VK_BEGIN_BATCH => return native_vk::begin_batch(),
+            NATIVE_VK_END_BATCH => return native_vk::end_batch(),
+            _ => (),
+        }
         if args[1] == NATIVE_VK_PREPARE {
             if args[2] == 0 || args[2].checked_add(std::mem::size_of::<VkPairRequest>() as u32).is_none() ||
                 args[3] == 0 || args[3].checked_add(4).is_none() { return Err(INVALID); }

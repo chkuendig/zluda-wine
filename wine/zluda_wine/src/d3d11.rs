@@ -127,16 +127,26 @@ pub mod vk {
             Ok((Self {device, surface}, [instance, physical, logical, queue, u64::from(family), u64::from(index)], image))
         }
 
-        pub unsafe fn submit<T>(&self, layout: u32, submit: impl FnOnce() -> T) -> T {
+        pub fn device_key(&self) -> usize { self.device.0 }
+
+        pub unsafe fn prepare_layout(&self, layout: u32) {
             let color = [1u32, 0, 1, 0, 1];
             let hint = if layout == 1 { 6 } else { 1 };
+            invoke!(self.device.0,5,(usize,*const u32,u32,u32)->(),self.surface.0,color.as_ptr(),hint,layout);
+        }
+
+        pub unsafe fn submit_group<T>(&self, submit: impl FnOnce() -> T) -> T {
             let device = self.device.0;
-            invoke!(device,5,(usize,*const u32,u32,u32)->(),self.surface.0,color.as_ptr(),hint,layout);
             invoke!(device,6,()->(),);
             invoke!(device,7,()->(),);
             let result = submit();
             invoke!(device,8,()->(),);
             result
+        }
+
+        pub unsafe fn submit<T>(&self, layout: u32, submit: impl FnOnce() -> T) -> T {
+            self.prepare_layout(layout);
+            self.submit_group(submit)
         }
     }
 }

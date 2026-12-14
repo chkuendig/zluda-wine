@@ -250,13 +250,18 @@ impl Resource {
 
 unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     let [operation, id, a, b, ..] = call.args;
+    match operation {
+        relay::BEGIN_BATCH => return super::native_vk::begin_batch(),
+        relay::END_BATCH => return super::native_vk::end_batch(),
+        _ => (),
+    }
     if operation == relay::REGISTER_REFUSED {
         ImportLog::open().record("array.register_refused", id as i32, format_args!("width={a} height={b}"));
         return Ok(());
     }
     let mut resources = RESOURCES.lock().map_err(|_| FAILED)?;
     if operation == relay::PREPARE {
-        if id == 0 || resources.len() == 256 { return Err(INVALID); }
+        if id == 0 { return Err(INVALID); }
         let mut next = NEXT_RESOURCE.lock().map_err(|_| FAILED)?;
         let id_out = *next;
         *next = next.checked_add(1).ok_or(OOM)?;

@@ -19,8 +19,8 @@ mod shared {
     }
     pub(super) fn oracle() -> bool { false }
     pub(super) unsafe fn registration_refused(_: &super::Resource, _: CUerror) {}
-    pub(super) unsafe fn transfer(t: &super::Resource, _: CUstream, _: bool, unmap: bool) -> CUresult {
-        crate::interop_tests::shared_transfer(t.flags, unmap);
+    pub(super) unsafe fn transfer_batch(resources: &[&super::Resource], _: CUstream, _: bool, unmap: bool) -> CUresult {
+        for resource in resources { crate::interop_tests::shared_transfer(resource.flags, unmap); }
         Ok(())
     }
 }
@@ -135,14 +135,14 @@ unsafe fn batch(count:u32,handles:*mut CUgraphicsResource,stream:CUstream,unmap:
         for i in 0..count {let handle=*handles.add(i as usize);for j in 0..i{if *handles.add(j as usize)==handle{return Err(CUerror::INVALID_VALUE);}}
             let node=find(handle);if node.is_null(){return Err(CUerror::INVALID_HANDLE);}let t=value(node);current(t)?;if t.poisoned{return Err(CUerror::UNKNOWN);}if t.mapped!=unmap{return Err(if unmap{CUerror::NOT_MAPPED}else{CUerror::ALREADY_MAPPED});}
         }
-        for i in 0..count {
-            let resource = value(find(*handles.add(i as usize)));
-            if let Err(error) = shared::transfer(resource, stream, ptsz, unmap) {
-                for j in 0..count {
-                    value(find(*handles.add(j as usize))).poisoned = true;
-                }
-                return Err(error);
+        let batch: Vec<_> = (0..count).map(|index| {
+            &*value(find(*handles.add(index as usize)))
+        }).collect();
+        if let Err(error) = shared::transfer_batch(&batch, stream, ptsz, unmap) {
+            for j in 0..count {
+                value(find(*handles.add(j as usize))).poisoned = true;
             }
+            return Err(error);
         }
         for i in 0..count{value(find(*handles.add(i as usize))).mapped=!unmap;}Ok(())
     })())

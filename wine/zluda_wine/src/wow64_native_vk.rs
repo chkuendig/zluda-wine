@@ -3,6 +3,7 @@
 use super::{graphics_memory::{abandon_return, wait_native_return, ImportLog}, graphics_gate::{PollRecord, RING}, *};
 use ash::{vk::{self, Handle}, Device, Instance};
 use std::{
+    cell::RefCell,
     os::fd::{FromRawFd, OwnedFd},
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{atomic::{AtomicBool, AtomicU32, Ordering}, mpsc, Arc},
@@ -151,12 +152,12 @@ impl NativeDevice {
         let required = self.device.get_buffer_memory_requirements(buffer.buffer);
         if required.size != bytes { return Err(UNSUPPORTED); }
         let memory = self.instance.get_physical_device_memory_properties(self.physical);
-        let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE |
-            vk::MemoryPropertyFlags::HOST_COHERENT;
-        let index = (0..memory.memory_type_count).find(|&i| {
-            required.memory_type_bits & (1 << i) != 0 &&
-                memory.memory_types[i as usize].property_flags.contains(want)
-        }).ok_or(UNSUPPORTED)?;
+        let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let required_flags = if zero_flag { host } else { vk::MemoryPropertyFlags::empty() };
+        let types = || (0..memory.memory_type_count).filter(|&i| required.memory_type_bits & (1 << i) != 0);
+        let choose = |flags| types().find(|&i| memory.memory_types[i as usize].property_flags.contains(flags));
+        let index = choose(required_flags | local).or_else(|| choose(required_flags)).ok_or(UNSUPPORTED)?;
         let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(OPAQUE_FD);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer.buffer);
         let allocation = vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(index)
@@ -194,11 +195,78 @@ impl Buffer {
 #[derive(Default)]
 struct Slot {
     commands: [vk::CommandBuffer; 3],
-    release: vk::Fence,
-    delivery: vk::Fence,
     epoch: u32,
-    release_submitted: bool,
     delivery_submitted: bool,
+}
+
+struct Submission {
+    command: vk::CommandBuffer,
+    wait: Option<(vk::Semaphore, u64)>,
+    signal: Option<(vk::Semaphore, u64)>,
+}
+
+impl Submission {
+    fn new(command: vk::CommandBuffer, wait: Option<(vk::Semaphore, u64)>,
+        signal: Option<(vk::Semaphore, u64)>) -> Self {
+        Self { command, wait, signal }
+    }
+}
+
+struct QueueBatch {
+    device: Device,
+    queue: vk::Queue,
+    commands: Vec<Submission>,
+}
+
+thread_local! {
+    static QUEUE_BATCH: RefCell<Option<Option<QueueBatch>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn begin_batch() -> Answer {
+    QUEUE_BATCH.with_borrow_mut(|batch| {
+        if batch.is_some() { return Err(INVALID); }
+        *batch = Some(None);
+        Ok(())
+    })
+}
+
+pub(super) unsafe fn end_batch() -> Answer {
+    let batch = QUEUE_BATCH.with_borrow_mut(Option::take).ok_or(INVALID)?;
+    if let Some(batch) = batch {
+        submit_queue(&batch.device, batch.queue, &batch.commands)?;
+    }
+    Ok(())
+}
+
+unsafe fn queue_commands<const N: usize>(vk: &NativeDevice, commands: [Submission; N]) -> Answer {
+    QUEUE_BATCH.with_borrow_mut(|batch| match batch {
+        None => submit_queue(&vk.device, vk.queue, &commands),
+        Some(active) => {
+            let batch = active.get_or_insert_with(|| QueueBatch {
+                device: vk.device.clone(), queue: vk.queue, commands: Vec::new(),
+            });
+            if batch.queue != vk.queue || batch.device.handle() != vk.device.handle() { return Err(INVALID); }
+            batch.commands.extend(commands);
+            Ok(())
+        }
+    })
+}
+
+unsafe fn submit_queue(device: &Device, queue: vk::Queue, commands: &[Submission]) -> Answer {
+    let mut timelines = commands.iter().map(|entry| {
+        let waits = entry.wait.as_ref().map_or(&[][..], |(_, value)| std::slice::from_ref(value));
+        let signals = entry.signal.as_ref().map_or(&[][..], |(_, value)| std::slice::from_ref(value));
+        vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(waits).signal_semaphore_values(signals)
+    }).collect::<Vec<_>>();
+    let stages = [vk::PipelineStageFlags::TRANSFER];
+    let submits = commands.iter().zip(&mut timelines).map(|(entry, timeline)| {
+        let waits = entry.wait.as_ref().map_or(&[][..], |(semaphore, _)| std::slice::from_ref(semaphore));
+        let signals = entry.signal.as_ref().map_or(&[][..], |(semaphore, _)| std::slice::from_ref(semaphore));
+        let wait_stages = if waits.is_empty() { &[][..] } else { stages.as_slice() };
+        vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&entry.command))
+            .wait_semaphores(waits).wait_dst_stage_mask(wait_stages).signal_semaphores(signals).push_next(timeline)
+    }).collect::<Vec<_>>();
+    vk_result(device.queue_submit(queue, &submits, vk::Fence::null()))
 }
 
 struct ReturnJob {
@@ -324,6 +392,9 @@ pub(super) struct Pair {
     flag: Buffer,
     ready: vk::Semaphore,
     returned: vk::Semaphore,
+    released: vk::Semaphore,
+    delivered: vk::Semaphore,
+    seed_fence: vk::Fence,
     commands: vk::CommandPool,
     slots: [Slot; RING],
     images: [VkRelayImage; 2],
@@ -369,6 +440,7 @@ impl Pair {
         let pci = vk.pci;
         let mut pair = Self { vk, input: Buffer::default(), input_stride: extent, output: Buffer::default(),
             flag: Buffer::default(), ready: vk::Semaphore::null(), returned: vk::Semaphore::null(),
+            released: vk::Semaphore::null(), delivered: vk::Semaphore::null(), seed_fence: vk::Fence::null(),
             commands: vk::CommandPool::null(), slots: Default::default(), images, row_texels,
             worker: None, epoch: 0, posted: 0, acquired: 0, safe_to_destroy: true, seed_submitted: false, log };
         // Do not let a queued release overwrite the input of an abandoned
@@ -383,6 +455,8 @@ impl Pair {
         };
         pair.ready = timeline(&pair)?;
         pair.returned = timeline(&pair)?;
+        pair.released = timeline(&pair)?;
+        pair.delivered = timeline(&pair)?;
         let device = &pair.vk.device;
         pair.commands = vk_result(device.create_command_pool(&vk::CommandPoolCreateInfo::default()
             .queue_family_index(pair.vk.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None))?;
@@ -390,9 +464,8 @@ impl Pair {
             .command_pool(pair.commands).command_buffer_count((RING * 3) as u32)))?;
         for (slot, commands) in pair.slots.iter_mut().zip(commands.chunks_exact(3)) {
             slot.commands.copy_from_slice(commands);
-            slot.release = vk_result(device.create_fence(&vk::FenceCreateInfo::default(), None))?;
-            slot.delivery = vk_result(device.create_fence(&vk::FenceCreateInfo::default(), None))?;
         }
+        pair.seed_fence = vk_result(device.create_fence(&vk::FenceCreateInfo::default(), None))?;
         pair.worker = Some(Worker::start(device, pair.returned)?);
         Ok((pair, [input, output, flag], pci))
     }
@@ -477,10 +550,10 @@ impl Pair {
         vk_result(device.end_command_buffer(command))?;
         let commands = [command];
         let submit = vk::SubmitInfo::default().command_buffers(&commands);
-        vk_result(device.queue_submit(self.vk.queue, &[submit], slot.release))?;
+        vk_result(device.queue_submit(self.vk.queue, &[submit], self.seed_fence))?;
         self.safe_to_destroy = false;
         self.seed_submitted = true;
-        match device.wait_for_fences(&[slot.release], true, REGISTRATION_SEED_NS) {
+        match device.wait_for_fences(&[self.seed_fence], true, REGISTRATION_SEED_NS) {
             Ok(()) => Ok(true),
             Err(vk::Result::TIMEOUT) => Ok(false),
             Err(error) => Err(error.as_raw()),
@@ -498,9 +571,12 @@ impl Pair {
         let slot = &self.slots[i];
         if slot.epoch != 0 {
             if !slot.delivery_submitted { return Err(INVALID); }
-            if !vk_result(device.get_fence_status(slot.delivery))? {
+            let value = u64::from(slot.epoch);
+            if vk_result(device.get_semaphore_counter_value(self.delivered))? < value {
                 self.log.record("native.ring_back_pressure", 0, format_args!("epoch={epoch} slot_epoch={}", slot.epoch));
-                if let Err(status) = device.wait_for_fences(&[slot.delivery], true, RING_WAIT_NS) {
+                let info = vk::SemaphoreWaitInfo::default().semaphores(std::slice::from_ref(&self.delivered))
+                    .values(std::slice::from_ref(&value));
+                if let Err(status) = device.wait_semaphores(&info, RING_WAIT_NS) {
                     if self.lost() { return Ok(false); }
                     return Err(status.as_raw());
                 }
@@ -512,11 +588,7 @@ impl Pair {
                 return Ok(false);
             }
         }
-        let release_fence = slot.release;
         let [copy, mark, _] = slot.commands;
-        if i == 0 { self.seed_submitted = false; }
-        vk_result(device.reset_fences(&[slot.release, slot.delivery]))?;
-        self.slots[i].release_submitted = false;
         self.slots[i].delivery_submitted = false;
         self.begin(copy)?;
         let input_offset = self.input_offset(epoch);
@@ -534,22 +606,13 @@ impl Pair {
             vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[],
             &[self.ownership(&self.flag, flag_offset, 4, true)], &[]);
         vk_result(device.end_command_buffer(mark))?;
-        let value = [u64::from(epoch)];
-        let semaphores = [self.ready];
-        let copies = [copy];
-        let markers = [mark];
-        let stages = [vk::PipelineStageFlags::TRANSFER];
-        let mut signal = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&value);
-        let mut wait = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&value);
-        let submits = [
-            vk::SubmitInfo::default().command_buffers(&copies).signal_semaphores(&semaphores).push_next(&mut signal),
-            vk::SubmitInfo::default().command_buffers(&markers).wait_semaphores(&semaphores)
-                .wait_dst_stage_mask(&stages).push_next(&mut wait),
-        ];
+        let value = u64::from(epoch);
         self.safe_to_destroy = false;
-        vk_result(device.queue_submit(self.vk.queue, &submits, release_fence))?;
+        queue_commands(&self.vk, [
+            Submission::new(copy, None, Some((self.ready, value))),
+            Submission::new(mark, Some((self.ready, value)), Some((self.released, value))),
+        ])?;
         self.slots[i].epoch = epoch;
-        self.slots[i].release_submitted = true;
         self.epoch = epoch;
         Ok(true)
     }
@@ -588,8 +651,6 @@ impl Pair {
         let i = Self::slot(epoch);
         let slot = &self.slots[i];
         if slot.epoch != epoch { return Err(INVALID); }
-        let semaphores = [self.returned];
-        let values = [u64::from(epoch)];
         let command = slot.commands[2];
         self.begin(command)?;
         let device = &self.vk.device;
@@ -606,12 +667,9 @@ impl Pair {
             self.image_copy(command, self.images[1], self.output.buffer, 0, false);
         }
         vk_result(device.end_command_buffer(command))?;
-        let commands = [command];
-        let stages = [vk::PipelineStageFlags::TRANSFER];
-        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
-        let submit = vk::SubmitInfo::default().command_buffers(&commands)
-            .wait_semaphores(&semaphores).wait_dst_stage_mask(&stages).push_next(&mut timeline);
-        vk_result(device.queue_submit(self.vk.queue, &[submit], slot.delivery))?;
+        let value = u64::from(epoch);
+        queue_commands(&self.vk, [Submission::new(command, Some((self.returned, value)),
+            Some((self.delivered, value)))])?;
         self.slots[i].delivery_submitted = true;
         self.acquired = epoch;
         Ok(())
@@ -620,12 +678,12 @@ impl Pair {
     pub(super) unsafe fn drain(&mut self) -> Answer {
         if let Some(worker) = &mut self.worker { worker.close()?; }
         let device = &self.vk.device;
-        let fences: Vec<_> = self.slots.iter().flat_map(|slot| [
-            slot.release_submitted.then_some(slot.release),
-            slot.delivery_submitted.then_some(slot.delivery),
-        ]).flatten().chain(self.seed_submitted.then_some(self.slots[0].release)).collect();
-        if !fences.is_empty() {
-            vk_result(device.wait_for_fences(&fences, true, CLOSE_NS))?;
+        let semaphores = [self.released, self.delivered];
+        let values = [u64::from(self.epoch), u64::from(self.acquired)];
+        let wait = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        vk_result(device.wait_semaphores(&wait, CLOSE_NS))?;
+        if self.seed_submitted {
+            vk_result(device.wait_for_fences(&[self.seed_fence], true, CLOSE_NS))?;
         }
         self.safe_to_destroy = true;
         Ok(())
@@ -640,10 +698,9 @@ impl Drop for Pair {
         }
         unsafe {
             let device = &self.vk.device;
-            for slot in &self.slots {
-                device.destroy_fence(slot.delivery, None);
-                device.destroy_fence(slot.release, None);
-            }
+            device.destroy_fence(self.seed_fence, None);
+            device.destroy_semaphore(self.released, None);
+            device.destroy_semaphore(self.delivered, None);
             device.destroy_command_pool(self.commands, None);
             device.destroy_semaphore(self.returned, None);
             device.destroy_semaphore(self.ready, None);

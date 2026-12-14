@@ -53,30 +53,55 @@ unsafe fn reference(t: &super::Resource) -> CUresult {
     Ok(())
 }
 
-pub(super) unsafe fn transfer(t: &super::Resource, stream: CUstream, ptsz: bool, unmap: bool) -> CUresult {
-    let resource = t.shared.as_ref().ok_or(CUerror::INVALID_HANDLE)?;
+pub(super) unsafe fn transfer_batch(resources: &[&super::Resource], stream: CUstream, ptsz: bool,
+    unmap: bool) -> CUresult {
     let stream = match unixlib::pack(stream) {
         0 if ptsz => 2,
         0 | 1 => 0,
         stream => stream,
     };
     let oracle = oracle();
-    let id = resource.id;
-    if !unmap {
-        if oracle { snapshot(t,true); }
-        let result = protected(t, || resource.interop.submit(resource.layout, || call(relay::RELEASE,id,stream,0)))?;
-        if result.args[2] == 0 { return Ok(()); }
-        if oracle { reference(t)?; }
-        call(relay::UPLOAD,id,stream,if oracle { t.pixels as u64 } else { 0 })?;
-    } else {
+    let mut groups = std::collections::BTreeMap::<usize, Vec<_>>::new();
+    for t in resources {
+        let resource = t.shared.as_ref().ok_or(CUerror::INVALID_HANDLE)?;
         let publish = u64::from(t.flags != 1);
-        let result = call(relay::RETURN,id,stream,publish)?;
-        if result.args[4] == 0 { return Ok(()); }
-        protected(t, || resource.interop.submit(resource.layout, || call(relay::ACQUIRE,id,publish,0)))?;
-        if oracle && publish != 0 {
-            snapshot(t,true);
-            reference(t)?;
-            call(relay::COMPARE_OUTPUT,id,t.pixels as u64,0)?;
+        if unmap && call(relay::RETURN,resource.id,stream,publish)?.args[4] == 0 { continue; }
+        if !unmap && oracle { snapshot(t,true); }
+        groups.entry(resource.interop.device_key()).or_default().push((*t, resource, publish));
+    }
+    for group in groups.values() {
+        let (first, main, _) = group[0];
+        let mut ready = Vec::with_capacity(group.len());
+        protected(first, || {
+            for (_, resource, _) in group {
+                resource.interop.prepare_layout(resource.layout);
+            }
+            main.interop.submit_group(|| {
+                call(relay::BEGIN_BATCH,0,0,0)?;
+                let staged: CUresult = (|| {
+                    for (t, resource, publish) in group {
+                        if unmap {
+                            call(relay::ACQUIRE,resource.id,*publish,0)?;
+                            ready.push((*t, resource, *publish));
+                        } else if call(relay::RELEASE,resource.id,stream,0)?.args[2] != 0 {
+                            ready.push((*t, resource, *publish));
+                        }
+                    }
+                    Ok(())
+                })();
+                let submitted = call(relay::END_BATCH,0,0,0).map(|_| ());
+                staged.and(submitted)
+            })
+        })?;
+        for (t, resource, publish) in ready {
+            if !unmap {
+                if oracle { reference(t)?; }
+                call(relay::UPLOAD,resource.id,stream,if oracle { t.pixels as u64 } else { 0 })?;
+            } else if oracle && publish != 0 {
+                snapshot(t,true);
+                reference(t)?;
+                call(relay::COMPARE_OUTPUT,resource.id,t.pixels as u64,0)?;
+            }
         }
     }
     Ok(())

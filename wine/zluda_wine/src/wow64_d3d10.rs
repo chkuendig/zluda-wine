@@ -398,6 +398,10 @@ unsafe fn map_shared_input(r: &mut Resource) -> Answer {
         com::vk_submit(native.device.0, || cuda(C32_NATIVE_VK_PAIR,
             &[r.device, NATIVE_VK_RELEASE, epoch]))
     })?;
+    arm_shared_input(r, epoch)
+}
+
+unsafe fn arm_shared_input(r: &mut Resource, epoch: u32) -> Answer {
     let status = traced("d3d10_relay_arm", &[r.index, epoch],
         || call(C32_GRAPHICS_ARM, &[r.device, epoch]));
     if status != 0 { return Err(status); }
@@ -493,6 +497,55 @@ unsafe fn publish_shared_output(r: &mut Resource, t: timing::Leg) -> Answer<bool
     Ok(true)
 }
 
+unsafe fn shared_batch_no_oracle(found: &[*mut Resource], unmap: bool) -> Answer {
+    let mut groups = std::collections::BTreeMap::<usize, Vec<_>>::new();
+    for &resource in found {
+        let r = &mut *resource;
+        if unmap { finish_shared_input(r)?; }
+        let stage = r.shared.as_ref().ok_or(UNKNOWN)?;
+        if !unmap || stage.return_token != 0 {
+            groups.entry(stage.native.device.0).or_default().push(resource);
+        }
+    }
+    for (device, resources) in groups {
+        guarded(&*resources[0], || {
+            for &resource in &resources {
+                let native = &(*resource).shared.as_ref().ok_or(UNKNOWN)?.native;
+                com::vk_handoff_layout(device, native.surface.0, native.layout);
+            }
+            com::vk_submit(device, || {
+                cuda(C32_NATIVE_VK_PAIR, &[0, NATIVE_VK_BEGIN_BATCH])?;
+                let staged: Answer = (|| {
+                    for &resource in &resources {
+                        let r = &*resource;
+                        let stage = r.shared.as_ref().ok_or(UNKNOWN)?;
+                        if unmap {
+                            let publish = u32::from(d3d10_copy::output(r.flags));
+                            cuda(C32_NATIVE_VK_PAIR, &[r.device, NATIVE_VK_ACQUIRE, stage.epoch, publish])?;
+                        } else {
+                            let epoch = stage.epoch.checked_add(1).ok_or(UNKNOWN)?;
+                            cuda(C32_NATIVE_VK_PAIR, &[r.device, NATIVE_VK_RELEASE, epoch])?;
+                        }
+                    }
+                    Ok(())
+                })();
+                let submitted = cuda(C32_NATIVE_VK_PAIR, &[0, NATIVE_VK_END_BATCH]);
+                staged.and(submitted)
+            })
+        })?;
+        for resource in resources {
+            let r = &mut *resource;
+            let epoch = r.shared.as_ref().ok_or(UNKNOWN)?.epoch;
+            if unmap {
+                r.shared.as_mut().ok_or(UNKNOWN)?.output_epoch = epoch;
+            } else {
+                arm_shared_input(r, epoch.checked_add(1).ok_or(UNKNOWN)?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
     if count==0{return Ok(());}if count>32||resources.is_null()||
         resources as usize as u64+count as u64*4>1u64<<32{return Err(INVALID);}
@@ -505,7 +558,15 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
         let input = &*resource;
         input.shared.as_ref().is_some_and(|stage| !unmap || stage.epoch != 0)
     });
-    let skip_sync = owns_shared_resources && (!unmap || !graphics_oracle());
+    if owns_shared_resources && !graphics_oracle() {
+        if let Err(error) = shared_batch_no_oracle(&found, unmap) {
+            for &r in &found { (*r).poisoned = true; }
+            return Err(error);
+        }
+        for r in found { (*r).mapped = !unmap; }
+        return Ok(());
+    }
+    let skip_sync = owns_shared_resources && !unmap;
     let active: Vec<_> = if unmap && graphics_oracle() {
         found.iter().copied().filter(|&input| (*input).active && marker_resource(&*input)).collect()
     } else { Vec::new() };
