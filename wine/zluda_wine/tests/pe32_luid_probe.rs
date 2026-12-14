@@ -72,8 +72,8 @@ unsafe fn invoke(out:*mut i8,node:*mut u32,device:i32)->i32 {
 }
 fn main(){unsafe{
     assert_eq!(std::mem::size_of::<usize>(),4);
-    assert_eq!(VERSION,14);assert_eq!(C32_RESERVED_59,59);
-    assert_eq!(C32_BOKEH_IMPORT_OUTPUT,74);
+    assert_eq!(VERSION,15);assert_eq!(C32_RESERVED_59,59);
+    assert_eq!(C32_RESERVED_74,74);
     std::env::set_var("PROTON_ENABLE_ZLUDA","1");
     // The trace opens on the first traced export; this is a Windows path, so
     // the frontend uses CreateFileA rather than Wine's Unix-path conversion.
@@ -99,7 +99,7 @@ fn main(){unsafe{
     assert_eq!(value,0x12345678);
     SERVER_VERSION.store(VERSION,Ordering::Relaxed);
     for opcode in [C32_DEVICE_ATTR,C32_RESERVED_59] {
-        for version in [3,4,5,6,7,8,9,10,11,12,13] {
+        for version in [3,4,5,6,7,8,9,10,11,12,13,14] {
             let mut old=Call32::new(opcode,&[0xdeadbeef,50,0]);old.version=version;
             assert!(!old.valid(),"v14 receiver must reject an old packet");
             assert_eq!(zluda_wine_call((&mut old as *mut Call32).cast()),0xc000000du32 as i32);
@@ -110,14 +110,13 @@ fn main(){unsafe{
     assert_eq!(raw(wow64_pe::cuModuleLoadDataEx as *const (),&[&mut module as *mut u32 as usize as u32,
         0xf1234567,1,&mut option as *mut u32 as usize as u32,&mut value as *mut u32 as usize as u32]),0);
     assert_eq!(module,0x40000020);
-    d3d10_fixture::off();
     let mut device=-1i32;let mut context=0u32;
     assert_eq!(raw(wow64_pe::cuD3D10GetDevice as *const (),&[&mut device as *mut i32 as usize as u32,1]),0);
     assert_eq!(device,0);
     assert_eq!(raw(wow64_pe::cuD3D10GetDevice as *const (),&[&mut device as *mut i32 as usize as u32,0]),1);
     assert_eq!(raw(wow64_pe::cuD3D10CtxCreate as *const (),&[&mut context as *mut u32 as usize as u32,
         &mut device as *mut i32 as usize as u32,4,d3d10_fixture::device() as u32]),0);
-    assert_eq!(context,0x40000020);
+    assert_eq!(context,0x40000010);
     assert_eq!(raw(wow64_pe::cuD3D10RegisterResource as *const (),&[0,0]),1);
     assert_eq!(raw(wow64_pe::cuModuleLoadFatBinary as *const (),&[&mut module as *mut u32 as usize as u32,0x1ee55001]),0);
     assert_eq!(raw(wow64_pe::cuTexRefSetAddress2D as *const (),&[0x40000050,1,256,256]),0);
@@ -151,8 +150,6 @@ fn main(){unsafe{
     assert_eq!(raw(wow64_pe::cuFuncSetSharedMemConfig as *const (),&[0x40000010,3]),1);
     assert_eq!(CONTEXT_CALLS.load(Ordering::Relaxed),4,"only the four context hints query the current context");
     d3d10_fixture::run(context);
-    std::env::set_var("ZLUDA_WINE_INTEROP","0");
-    assert_eq!(raw(wow64_pe::cuD3D10RegisterResource as *const (),&[1,0]),801);
     let path=std::path::PathBuf::from(format!("{}.{}",trace.display(),std::process::id()));
     let log=std::fs::read_to_string(&path).expect("PE32 call trace file");
     let _=std::fs::remove_file(&path);

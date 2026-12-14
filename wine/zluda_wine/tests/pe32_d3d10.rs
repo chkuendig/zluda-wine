@@ -141,28 +141,6 @@ unsafe fn registration_none_roundtrips(){
     }
     assert_eq!(FREES.load(Relaxed),frees+2);
 }
-pub unsafe fn off(){
-    let before=QUERIES.load(Relaxed);let mut canary=[0xdeadbeefu32;4];let p=pointer(canary.as_mut_ptr());
-    for value in [None,Some("0"),Some("true"),Some("01"),Some("1 ")]{
-        match value{None=>std::env::remove_var("ZLUDA_WINE_INTEROP"),Some(v)=>std::env::set_var("ZLUDA_WINE_INTEROP",v)}
-        for (f,a) in [(api::cuD3D10RegisterResource as *const (),vec![1,0]),
-            (api::cuD3D10UnregisterResource as *const (),vec![1]),
-            (api::cuD3D10MapResources as *const (),vec![1,1]),(api::cuD3D10UnmapResources as *const (),vec![1,1]),
-            (api::cuD3D10ResourceSetMapFlags as *const (),vec![1,2]),
-            (api::cuD3D10ResourceGetMappedPointer as *const (),vec![p,1,0]),
-            (api::cuD3D10ResourceGetMappedSize as *const (),vec![p,1,0]),
-            (api::cuD3D10ResourceGetMappedPitch as *const (),vec![p,p+4,1,0]),
-            (api::cuD3D10ResourceGetSurfaceDimensions as *const (),vec![p,p+4,p+8,1,0]),
-            (super::wow64_stubs::cuD3D10ResourceGetMappedArray as *const (),vec![p,1,0])]{assert_eq!(raw(f,&a),801);}
-        assert_eq!(canary,[0xdeadbeef;4]);
-    }
-    let mut context=0u32;let mut ordinal=-1i32;
-    assert_eq!(raw(api::cuD3D10CtxCreate as *const (),&[pointer(&mut context),pointer(&mut ordinal),4,1]),0);
-    assert_eq!(ordinal,0);assert_eq!(raw(api::cuCtxDestroy_v2 as *const (),&[context]),0);
-    assert_eq!(QUERIES.load(Relaxed),before,"OFF context and resource calls never touch COM");
-    std::env::set_var("ZLUDA_WINE_INTEROP","1");
-    println!("PE32 D3D10 OFF PASS: stage1 context, all801 resource results, untouched outputs and no COM");
-}
 pub unsafe fn run(first_context:u32){
     let texture=fixture().objects[1];let buffer=fixture().objects[6];
     assert_eq!(raw(api::cuD3D10RegisterResource as *const (),&[texture as u32,1]),801);

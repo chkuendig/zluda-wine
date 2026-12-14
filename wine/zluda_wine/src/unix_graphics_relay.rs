@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Native CUDA array adapters for the shared Vulkan flag and return timeline.
-use super::{bokeh::{wait_native_return, Hip, ImportLog, ReturnEvent}, bokeh_gate::Gate, native_vk::Pair, *};
+use super::{graphics_memory::{wait_native_return, Hip, ImportLog, ReturnEvent}, graphics_gate::Gate, native_vk::Pair, *};
 use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_relay_protocol as relay};
 use std::{
     collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, AtomicU64, Ordering},
@@ -95,7 +95,7 @@ impl Resource {
         hip.verify_device(pci, Some(&log))?;
         let mut resource = Self { pair, hip, gate:None, input:(0,0), output:(0,0), context,
             scratch:0, array:request.array, width:image.width, height:image.height, epoch:0, stream:None,
-            oracle:relay::oracle(), log };
+            oracle:graphics_oracle(), log };
         let result = (|| {
             native("cuMemAlloc_v2", &[mutable(&mut resource.scratch), bytes as u64])?;
             resource.input = hip.import_external(input.as_raw_fd(), extent, "payload", &resource.log)?;
@@ -176,7 +176,7 @@ impl Resource {
         let mut device = -1i32;
         native("cuCtxGetDevice", &[mutable(&mut device)])?;
         ReturnEvent::record(token, device, stream as usize)?;
-        if let Err(error) = self.pair.post(self.epoch, token, gate.poll_record(self.epoch)) {
+        if let Err(error) = self.pair.post(self.epoch, token, gate.poll_record(self.epoch, true)) {
             let _ = wait_native_return(token, || ());
             return Err(error);
         }
@@ -212,7 +212,6 @@ impl Resource {
 }
 
 unsafe fn operate(call: &mut unixlib::Call) -> Answer {
-    if !relay::enabled() { return Err(UNSUPPORTED); }
     let [operation, id, a, b, ..] = call.args;
     if operation == relay::REGISTER_REFUSED {
         ImportLog::open().record("array.register_refused", id as i32, format_args!("width={a} height={b}"));
@@ -279,9 +278,9 @@ pub(crate) fn blocks_context_destroy(call: &unixlib::Call) -> bool {
     const PRIMARY_RESET: u64 = unixlib::function_id("cuDevicePrimaryCtxReset");
     const PRIMARY_RESET_V2: u64 = unixlib::function_id("cuDevicePrimaryCtxReset_v2");
     match call.function {
-        DESTROY | DESTROY_V2 | DETACH if relay::enabled() => RESOURCES.lock().map_or(true, |resources|
+        DESTROY | DESTROY_V2 | DETACH => RESOURCES.lock().map_or(true, |resources|
             resources.values().any(|resource| resource.context == call.args[0] as usize)),
-        PRIMARY_RELEASE | PRIMARY_RELEASE_V2 | PRIMARY_RESET | PRIMARY_RESET_V2 if relay::enabled() =>
+        PRIMARY_RELEASE | PRIMARY_RELEASE_V2 | PRIMARY_RESET | PRIMARY_RESET_V2 =>
             RESOURCES.lock().map_or(true, |resources| !resources.is_empty()),
         _ => false,
     }

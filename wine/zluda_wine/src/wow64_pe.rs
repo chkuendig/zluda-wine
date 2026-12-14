@@ -61,6 +61,8 @@ pub(super) unsafe fn trace_open() -> bool { *TRACE.get_or_init(|| open_trace()) 
 /// text was written; false when tracing is off or WriteFile failed or wrote fewer bytes, so the caller
 /// can fall back explicitly instead of silently losing the line.
 pub(super) unsafe fn trace_text(text: &[u8]) -> bool {
+    let Some(row) = text.strip_suffix(b"\n") else { return false; };
+    if row.contains(&b'\n') { return false; }
     let handle = *TRACE.get_or_init(|| open_trace());
     if handle == 0 { return false; }
     let _write = TRACE_WRITES.lock();
@@ -72,8 +74,8 @@ pub(super) unsafe fn traced(name: &str, args: &[u32], body: impl FnOnce() -> i32
     let handle = *TRACE.get_or_init(|| open_trace());
     if handle == 0 { return body(); }
     static MINIMAL: OnceLock<bool> = OnceLock::new();
-    if *MINIMAL.get_or_init(|| std::env::var_os("ZLUDA_WINE_BOKEH_MINIMAL_LOG").is_some_and(|v| v == "1"))
-        && !name.starts_with("d3d10_bokeh_")
+    if *MINIMAL.get_or_init(|| std::env::var_os("ZLUDA_WINE_GRAPHICS_RELAY_MINIMAL_LOG").is_some_and(|v| v == "1"))
+        && !name.starts_with("d3d10_relay_")
         && !matches!(name, "cuD3D10GetDevice" | "cuModuleLoadFatBinary" | "cuLaunchGridAsync")
     { return body(); }
     let start = now_us();
@@ -115,18 +117,6 @@ forward!(cuDeviceGet(out: *mut i32, ordinal: i32) => C32_DEVICE_GET [pointer(out
 pub unsafe extern "system" fn cuD3D10GetDevice(out: *mut i32, adapter: *mut c_void) -> i32 {
     traced("cuD3D10GetDevice", &[pointer(out), pointer(adapter)], || {
         if adapter.is_null() { INVALID } else { call(C32_DEVICE_GET, &[pointer(out), 0]) }
-    })
-}
-pub(super) unsafe fn d3d10_context(out: *mut *mut c_void, device: *mut i32,
-    flags: u32, graphics: *mut c_void) -> i32 {
-    traced("cuD3D10CtxCreate", &[pointer(out), pointer(device), flags, pointer(graphics)], || {
-        if out.is_null() || device.is_null() || graphics.is_null() { return INVALID; }
-        let mut ordinal = 0i32;
-        let status = call(C32_DEVICE_GET, &[pointer(&mut ordinal), 0]);
-        if status != 0 { return status; }
-        let status = call(C32_CTX_CREATE, &[pointer(out), flags, ordinal as u32]);
-        if status == 0 { std::ptr::write_unaligned(device, ordinal); }
-        status
     })
 }
 forward!(cuDeviceGetName(out: *mut c_char, bytes: i32, dev: i32) => C32_DEVICE_NAME [pointer(out), bytes as u32, dev as u32]);

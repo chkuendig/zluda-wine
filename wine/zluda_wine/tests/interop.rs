@@ -61,7 +61,6 @@ unsafe extern "win64" fn unmap(_: *mut c_void,_:*mut c_void,_:u32){assert_eq!(DE
 unsafe extern "win64" fn end(_: *mut c_void,_:*mut c_void){assert_eq!(DEPTH.load(Relaxed),1);}
 unsafe extern "win64" fn flush(_: *mut c_void){assert_eq!(DEPTH.load(Relaxed),1);}
 unsafe extern "win64" fn data(_: *mut c_void,_:*mut c_void,out:*mut c_void,bytes:u32,flags:u32)->i32{assert_eq!(DEPTH.load(Relaxed),1);assert!(out.is_null());assert_eq!((bytes,flags),(0,1));0}
-pub unsafe fn available(_: &[u8])->CUresult{Ok(())}
 pub unsafe fn raw(name:&str,args:&[u64])->CUresult{
     CALLS.fetch_add(1,Relaxed);assert_eq!(DEPTH.load(Relaxed),0);
     match name{
@@ -79,41 +78,46 @@ pub unsafe fn raw(name:&str,args:&[u64])->CUresult{
         _=>return Err(CUerror::NOT_SUPPORTED),
     }Ok(())
 }
-unsafe fn off(){
-    let mut out=0x55usize as CUgraphicsResource;let h=std::ptr::null_mut();let before=CALLS.load(Relaxed);
-    assert_eq!(api::cuGraphicsD3D11RegisterResource(&mut out,h,0),Err(CUerror::UNKNOWN));
-    assert_eq!(api::cuGraphicsD3D11RegisterResource(&mut out,h,1),Err(CUerror::INVALID_VALUE));assert_eq!(out as usize,0x55);
-    for f in [api::cuGraphicsMapResources,api::cuGraphicsMapResources_ptsz,api::cuGraphicsUnmapResources,api::cuGraphicsUnmapResources_ptsz]{assert_eq!(f(1,1usize as *mut _,CUstream(std::ptr::null_mut())),Err(CUerror::NOT_SUPPORTED));}
-    let mut canary=[0xfeedbeefdeadbeefu64;4];let p=canary.as_mut_ptr();
-    assert_eq!(api::cuGraphicsSubResourceGetMappedArray(p.cast(),out,0,0),Err(CUerror::NOT_SUPPORTED));
-    assert_eq!(api::cuGraphicsResourceGetMappedPointer(p.cast(),p.add(1).cast(),out),Err(CUerror::NOT_SUPPORTED));
-    assert_eq!(api::cuGraphicsResourceGetMappedPointer_v2(p.cast(),p.add(1).cast(),out),Err(CUerror::NOT_SUPPORTED));
-    assert_eq!(api::cuGraphicsResourceGetMappedMipmappedArray(p.cast(),out),Err(CUerror::NOT_SUPPORTED));
-    assert_eq!(api::cuGraphicsResourceSetMapFlags(out,0),Err(CUerror::NOT_SUPPORTED));
-    assert_eq!(api::cuGraphicsResourceSetMapFlags_v2(out,2),Err(CUerror::NOT_SUPPORTED));
-    assert_eq!(api::cuGraphicsUnregisterResource(out),Err(CUerror::NOT_SUPPORTED));
-    assert_eq!(canary,[0xfeedbeefdeadbeef;4]);assert_eq!(CALLS.load(Relaxed),before);
+pub fn shared_transfer(flags: u32, unmap: bool) {
+    let mut images = IMAGES.lock().unwrap();
+    if !unmap {
+        let mut input = [0; 32];
+        input.copy_from_slice(&images.texture[..32]);
+        images.cuda = input;
+    } else if flags != 1 {
+        let output = images.cuda;
+        images.texture[..32].copy_from_slice(&output);
+    }
 }
+
 #[test]
-fn d3d11_opt_in_off_on_off_preserves_stubs_and_copies(){unsafe{
-    let old=std::env::var_os("ZLUDA_WINE_INTEROP");
-    for value in [None,Some("0"),Some("true"),Some("01"),Some("1 ")]{match value{None=>std::env::remove_var("ZLUDA_WINE_INTEROP"),Some(v)=>std::env::set_var("ZLUDA_WINE_INTEROP",v)};off();}
-    std::env::set_var("ZLUDA_WINE_INTEROP","1");let mut handle=std::ptr::null_mut();
-    assert_eq!(api::cuGraphicsD3D11RegisterResource(&mut handle,objects()[1] as *mut _,0),Ok(()));
-    assert_eq!(PROTECTED.load(Relaxed),1);
-    assert_eq!(api::cuGraphicsMapResources(1,&mut handle,CUstream(std::ptr::null_mut())),Ok(()));
-    let mut array=std::ptr::null_mut();assert_eq!(api::cuGraphicsSubResourceGetMappedArray(&mut array,handle,0,0),Ok(()));assert_eq!(array as usize,0x30);
-    IMAGES.lock().unwrap().cuda[0]=9;
-    assert_eq!(api::cuGraphicsUnmapResources(1,&mut handle,CUstream(std::ptr::null_mut())),Ok(()));assert_eq!(IMAGES.lock().unwrap().texture[0],9);
-    IMAGES.lock().unwrap().texture[0]=7;
-    assert_eq!(api::cuGraphicsMapResources_ptsz(1,&mut handle,CUstream(std::ptr::null_mut())),Ok(()));assert_eq!(IMAGES.lock().unwrap().cuda[0],7);
-    assert_eq!(api::cuGraphicsUnmapResources_ptsz(1,&mut handle,CUstream(std::ptr::null_mut())),Ok(()));
-    assert_eq!(api::cuGraphicsResourceSetMapFlags(handle,1),Ok(()));
-    assert_eq!(api::cuGraphicsMapResources(1,&mut handle,CUstream(std::ptr::null_mut())),Ok(()));IMAGES.lock().unwrap().cuda[0]=4;
-    assert_eq!(api::cuGraphicsUnmapResources(1,&mut handle,CUstream(std::ptr::null_mut())),Ok(()));assert_eq!(IMAGES.lock().unwrap().texture[0],7);
-    std::env::set_var("ZLUDA_WINE_INTEROP","0");off();
-    std::env::set_var("ZLUDA_WINE_INTEROP","1");assert_eq!(api::cuGraphicsUnregisterResource(handle),Ok(()));
-    for &p in objects(){assert_eq!((*(p as *const Object)).refs.load(Relaxed),1);}
-    assert_eq!(DEPTH.load(Relaxed),0);
-    match old{Some(v)=>std::env::set_var("ZLUDA_WINE_INTEROP",v),None=>std::env::remove_var("ZLUDA_WINE_INTEROP")}
-}}
+fn d3d11_default_relay_retains_registration_and_mapping_contract() {
+    unsafe {
+        let mut handle = std::ptr::null_mut();
+        let stream = CUstream(std::ptr::null_mut());
+        let texture = objects()[1] as *mut _;
+        assert_eq!(api::cuGraphicsD3D11RegisterResource(&mut handle, std::ptr::null_mut(), 0),
+                   Err(CUerror::INVALID_VALUE));
+        assert_eq!(api::cuGraphicsD3D11RegisterResource(&mut handle, texture, 0), Ok(()));
+        assert_eq!(PROTECTED.load(Relaxed), 1);
+        assert_eq!(api::cuGraphicsMapResources(1, &mut handle, stream), Ok(()));
+        assert_eq!(api::cuGraphicsMapResources(1, &mut handle, stream),
+                   Err(CUerror::ALREADY_MAPPED));
+        let mut array = std::ptr::null_mut();
+        assert_eq!(api::cuGraphicsSubResourceGetMappedArray(&mut array, handle, 0, 0), Ok(()));
+        assert_eq!(array as usize, 0x30);
+        IMAGES.lock().unwrap().cuda[0] = 9;
+        assert_eq!(api::cuGraphicsUnmapResources(1, &mut handle, stream), Ok(()));
+        assert_eq!(IMAGES.lock().unwrap().texture[0], 9);
+        assert_eq!(api::cuGraphicsResourceSetMapFlags(handle, 1), Ok(()));
+        assert_eq!(api::cuGraphicsMapResources_ptsz(1, &mut handle, stream), Ok(()));
+        IMAGES.lock().unwrap().cuda[0] = 4;
+        assert_eq!(api::cuGraphicsUnmapResources_ptsz(1, &mut handle, stream), Ok(()));
+        assert_eq!(IMAGES.lock().unwrap().texture[0], 9);
+        assert_eq!(api::cuGraphicsUnregisterResource(handle), Ok(()));
+        for &p in objects() {
+            assert_eq!((*(p as *const Object)).refs.load(Relaxed), 1);
+        }
+        assert_eq!(DEPTH.load(Relaxed), 0);
+    }
+}

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // One workgroup. Preserve the last valid CUDA input if the marker times out.
-extern "C" __global__ void copy_bokeh_after_epoch(
+extern "C" __global__ void copy_shared_input(
     unsigned int* flag, unsigned int epoch, unsigned long long max_ticks,
     const unsigned int* source, unsigned int* destination, unsigned int* completed,
     unsigned int words, unsigned int* snapshot, unsigned long long* stats) {
@@ -47,7 +47,7 @@ extern "C" __global__ void copy_bokeh_after_epoch(
 
 // Runs behind the original game kernel in its legacy default stream. If the
 // bounded input wait expired, keep the previous complete shared output.
-extern "C" __global__ void publish_bokeh_epoch(
+extern "C" __global__ void publish_shared_output(
     const unsigned int* completed, unsigned int epoch,
     const unsigned int* source, unsigned int* shared_output, unsigned int words) {
     if (*completed != epoch)

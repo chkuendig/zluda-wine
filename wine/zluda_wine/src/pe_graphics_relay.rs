@@ -2,6 +2,7 @@
 //! D3D11 texture arrays using the shared Vulkan/HIP graphics handoff.
 use super::*;
 use crate::{graphics_relay_protocol as relay, pe_wrappers::submit};
+pub(super) use crate::wow64_protocol::graphics_oracle as oracle;
 
 pub(super) struct Resource {
     interop: com::vk::Interop,
@@ -53,7 +54,7 @@ pub(super) unsafe fn transfer(t: &super::Resource, stream: CUstream, ptsz: bool,
         0 | 1 => 0,
         stream => stream,
     };
-    let oracle = relay::oracle();
+    let oracle = oracle();
     let id = resource.id;
     if !unmap {
         if oracle { snapshot(t,true); }

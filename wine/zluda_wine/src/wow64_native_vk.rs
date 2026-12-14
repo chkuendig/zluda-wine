@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! JC2's Rust-owned staging and submissions on stock DXVK's graphics queue.
-use super::{bokeh::{wait_native_return, ImportLog}, bokeh_gate::{PollRecord, RING}, *};
+use super::{graphics_memory::{wait_native_return, ImportLog}, graphics_gate::{PollRecord, RING}, *};
 use ash::{vk::{self, Handle}, Device, Instance};
 use std::{
     os::fd::{FromRawFd, OwnedFd},
@@ -507,7 +507,12 @@ impl Pair {
         if publish { self.image_copy(command, self.images[1], self.output.buffer, false); }
         vk_result(device.end_command_buffer(command))?;
         let commands = [command];
-        let submit = vk::SubmitInfo::default().command_buffers(&commands);
+        // Keep the device-side dependency for the ownership acquire. The host
+        // wait above has already proved this timeline value is satisfied.
+        let stages = [vk::PipelineStageFlags::TRANSFER];
+        let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+        let submit = vk::SubmitInfo::default().command_buffers(&commands)
+            .wait_semaphores(&semaphores).wait_dst_stage_mask(&stages).push_next(&mut timeline);
         vk_result(device.queue_submit(self.vk.queue, &[submit], slot.delivery))?;
         self.slots[i].delivery_submitted = true;
         self.acquired = epoch;
@@ -554,7 +559,7 @@ impl Drop for Pair {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::bokeh::wait_for_producer;
+    use super::super::graphics_memory::wait_for_producer;
     use std::time::Duration;
 
     // The no-oracle worker runs this path after Vulkan has queued its wait.

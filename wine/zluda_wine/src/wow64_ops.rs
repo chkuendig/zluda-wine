@@ -63,7 +63,7 @@ impl State {
             }
             C32_CTX_SYNC => {
                 native("cuCtxSynchronize", &[])?;
-                for alias in &mut self.context_mut().bokeh {
+                for alias in &mut self.context_mut().graphics_memory {
                     if let Some(gate) = alias.gate.as_mut() { gate.verify_after_sync()?; }
                 }
                 Ok(())
@@ -200,14 +200,8 @@ impl State {
                     .filter(|&n| n <= u32::MAX as usize).ok_or(INVALID)?;
                 let device = self.translate(a[2], span as u32)?;
                 let texture = self.handles[h].native as u64;
-                if let Some(alias) = self.context_mut().bokeh.iter_mut().find(|alias| alias.offset == a[2]) {
-                    if alias.bind(texture, a[2], a[3], row, span, &d, device)? {
-                        return Ok(());
-                    }
-                }
                 native("cuTexRefSetAddress2D_v3", &[texture, address(&d), device, a[3] as u64])?;
-                for alias in &mut self.context_mut().bokeh {
-                    alias.unbound(texture);
+                for alias in &mut self.context_mut().graphics_memory {
                     alias.note_gated_binding(a[2], a[3], row, span)?;
                 }
                 Ok(())
@@ -237,16 +231,13 @@ impl State {
                         let address = if a[1] == 0 { 0 } else { self.translate(a[1], a[2].max(1))? };
                         let mut offset = 0usize;
                         native("cuTexRefSetAddress_v2", &[mutable(&mut offset), value, address, x[2]])?;
-                        for alias in &mut self.context_mut().bokeh {
-                            alias.unbound(value);
-                        }
                         if offset > u32::MAX as usize { return Err(UNSUPPORTED); }
                         if a[3] != 0 { write32(a[3], offset as u32); }
                         Ok(())
                     }
                 }
             }
-            C32_BOKEH_COMPARE | C32_BOKEH_RETURN | C32_BOKEH_CLOSE | C32_BOKEH_ARM => self.bokeh_operation(op, a),
+            C32_GRAPHICS_COMPARE | C32_GRAPHICS_RETURN | C32_GRAPHICS_CLOSE | C32_GRAPHICS_ARM => self.graphics_operation(op, a),
             _ => self.dispatch_module(op, a),
         }
     }

@@ -22,15 +22,3 @@ pub struct ArrayRequest {
 }
 
 const _: () = assert!(std::mem::size_of::<ArrayRequest>() == 80);
-
-pub fn enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("SteamAppId").is_some_and(|value| value == "208650") &&
-            std::env::var_os("ZLUDA_WINE_GRAPHICS_RELAY").is_some_and(|value| value == "1")
-    })
-}
-
-pub fn oracle() -> bool {
-    std::env::var_os("ZLUDA_WINE_GRAPHICS_RELAY_ORACLE").is_some_and(|value| value == "1")
-}

@@ -5,7 +5,7 @@
 include!(concat!(env!("OUT_DIR"), "/wow64_contract.rs"));
 include!(concat!(env!("OUT_DIR"), "/schema.rs"));
 pub const MAGIC: u64 = 0x32454e4957414443;
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 // Protocol rule: append new operations and bump VERSION for schema
 // changes. Retired IDs stay reserved forever. ID 59 (formerly C32_DEVICE_UUID)
 // is reserved and returns UNSUPPORTED without accessing its argument words.
@@ -80,8 +80,8 @@ impl VkRelayImage {
 const _: () = assert!(std::mem::size_of::<VkPairRequest>() == 80);
 const _: () = assert!(std::mem::size_of::<VkRelayImage>() == 24);
 
-pub fn native_vk_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("ZLUDA_WINE_D3D10_NATIVE_VK")
+pub fn graphics_oracle() -> bool {
+    static ORACLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ORACLE.get_or_init(|| std::env::var_os("ZLUDA_WINE_GRAPHICS_RELAY_ORACLE")
         .is_some_and(|value| value == "1"))
 }

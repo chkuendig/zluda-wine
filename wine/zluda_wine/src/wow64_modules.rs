@@ -186,15 +186,15 @@ impl State {
         for (i, global) in self.handles[module].globals.iter().enumerate() {
             params[nargs + 1 + i] = address(&global.offset) as usize;
         }
-        if stream != 0 && self.context().bokeh.iter().any(|alias| alias.uses_default_stream()) {
+        if stream != 0 && self.context().graphics_memory.iter().any(|alias| alias.uses_default_stream()) {
             return Err(UNSUPPORTED);
         }
-        let gated = self.context().bokeh.iter().position(|alias| alias.requires_bokeh_launch());
+        let gated = self.context().graphics_memory.iter().position(|alias| alias.requires_gated_launch());
         if let Some(index) = gated {
             if nargs != 5 || dimensions != [20, 50, 1, 32, 8, 1, 0] {
                 return Err(UNSUPPORTED);
             }
-            self.context_mut().bokeh[index].enqueue_gate(stream)?;
+            self.context_mut().graphics_memory[index].enqueue_gate(stream)?;
         }
         native("cuLaunchKernel", &[self.handles[h].native as u64,
             dimensions[0] as u64, dimensions[1] as u64, dimensions[2] as u64,

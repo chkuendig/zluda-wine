@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Bounded Vulkan-to-HIP hand-off for the private Bokeh witness.
 use super::*;
-use super::bokeh::{Hip, ImportLog, HIP_EVENT_SYSTEM_RELEASE, wait_for_producer};
+use super::graphics_memory::{Hip, ImportLog, HIP_EVENT_SYSTEM_RELEASE, wait_for_producer};
 use std::os::fd::AsRawFd;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ const FLAG_OFFSET: u64 = 4096;
 const HOST_FAILURE: i32 = 999;
 const DECK_HIP_WALLCLOCK_KHZ: i32 = 10017; // HIP 7.2.4 hipDeviceAttributeWallClockRate.
 const SOURCE: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(concat!(
-    include_str!("wow64_bokeh_gate.hip"), "\0").as_bytes()) };
+    include_str!("wow64_graphics_gate.hip"), "\0").as_bytes()) };
 
 // Pinned HIP 7.2.4 hipPointerAttribute_t on x86_64.
 #[repr(C)]
@@ -94,7 +94,7 @@ unsafe fn compiler_log_tail(compiler: &crate::unix_wrappers::BokehCompiler, prog
 
 unsafe fn compile(log: &ImportLog) -> Result<Vec<u8>, i32> {
     let compiler = log.result("compiler.open",
-        crate::unix_wrappers::bokeh_compiler(|stage, status, fields| log.record(stage, status, fields)))?;
+        crate::unix_wrappers::graphics_compiler(|stage, status, fields| log.record(stage, status, fields)))?;
     macro_rules! rtc {
         ($name:literal) => {
             std::mem::transmute(compiler.symbol(concat!($name, "\0").as_bytes()).map_err(|status| {
@@ -110,7 +110,7 @@ unsafe fn compile(log: &ImportLog) -> Result<Vec<u8>, i32> {
     let code: unsafe extern "C" fn(usize, *mut u8) -> i32 = rtc!("hiprtcGetCode");
     let destroy: unsafe extern "C" fn(*mut usize) -> i32 = rtc!("hiprtcDestroyProgram");
     let mut program = 0;
-    let status = create(&mut program, SOURCE.as_ptr(), c"copy_bokeh_after_epoch.hip".as_ptr(), 0,
+    let status = create(&mut program, SOURCE.as_ptr(), c"copy_shared_input.hip".as_ptr(), 0,
         std::ptr::null(), std::ptr::null());
     checked(log, "compiler.hiprtcCreateProgram", status, format_args!(""))?;
     let result = (|| {
@@ -284,11 +284,11 @@ impl Gate {
         };
         let status = (self.api.load)(&mut self.module, image.as_ptr());
         checked(log, "compiler.hipModuleLoadData", status, format_args!("bytes={}", image.len()))?;
-        let status = (self.api.function)(&mut self.kernel, self.module, c"copy_bokeh_after_epoch".as_ptr());
-        checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=copy_bokeh_after_epoch"))?;
+        let status = (self.api.function)(&mut self.kernel, self.module, c"copy_shared_input".as_ptr());
+        checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=copy_shared_input"))?;
         if publication {
-            let status = (self.api.function)(&mut self.publish_kernel, self.module, c"publish_bokeh_epoch".as_ptr());
-            checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=publish_bokeh_epoch"))?;
+            let status = (self.api.function)(&mut self.publish_kernel, self.module, c"publish_shared_output".as_ptr());
+            checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=publish_shared_output"))?;
         }
 
         (self.handle, self.flag) = self.hip.import_external(fd.as_raw_fd(), FLAG_SIZE as u64, "flag", log)?;
@@ -365,7 +365,7 @@ impl Gate {
         }
         // A successful HIP event orders both the device marker record and the
         // gated copy. Do not submit the game's consumer on a stale or missed epoch.
-        let record = self.poll_record(epoch).ok_or(HOST_FAILURE)?.read();
+        let record = self.poll_record(epoch, false).ok_or(HOST_FAILURE)?.read();
         if let Err(status) = verify_input_epoch(epoch, record) {
             let [read_epoch, polls, begin, ready, matched] = record;
             ImportLog::open().record("native.marker_timeout", status, format_args!(
@@ -387,16 +387,6 @@ impl Gate {
 
     pub(super) fn compared(&mut self) {
         if let Epoch::Verified(epoch) = self.epoch { self.epoch = Epoch::Compared(epoch); }
-    }
-
-    pub(super) fn finish(&mut self, require_comparison: bool) -> Answer {
-        match self.epoch {
-            Epoch::Compared(_) => (),
-            Epoch::Verified(_) if !require_comparison => (),
-            _ => return Err(INVALID),
-        }
-        self.epoch = Epoch::Idle;
-        Ok(())
     }
 
     pub(super) unsafe fn publish(&mut self, epoch: u32, source: u64, output: u64, oracle: bool) -> Answer {
@@ -422,10 +412,10 @@ impl Gate {
         Ok(())
     }
 
-    pub(super) fn poll_record(&self, epoch: u32) -> Option<PollRecord> {
+    pub(super) fn poll_record(&self, epoch: u32, count_only: bool) -> Option<PollRecord> {
         self.polls.as_ref().map(|polls| PollRecord {
             address: polls.host + PollStats::offset(epoch), epoch,
-            count_only: crate::graphics_relay_protocol::enabled(),
+            count_only,
         })
     }
 

@@ -28,7 +28,7 @@ impl BokehCompiler {
     }
 }
 
-pub(super) unsafe fn bokeh_compiler(
+pub(super) unsafe fn graphics_compiler(
     log: impl Fn(&str, i32, std::fmt::Arguments<'_>),
 ) -> Result<&'static BokehCompiler, i32> {
     use std::os::unix::ffi::OsStrExt;

@@ -8,9 +8,9 @@ use std::{ffi::{c_char, c_void, CStr, CString}, sync::{Mutex, OnceLock}};
 #[path = "wow64_modules.rs"] mod modules;
 #[path = "wow64_legacy.rs"] mod legacy;
 #[path = "wow64_ops.rs"] mod ops;
-#[path = "wow64_bokeh.rs"] mod bokeh;
-#[path = "wow64_bokeh_gate.rs"]
-mod bokeh_gate;
+#[path = "wow64_graphics_memory.rs"] mod graphics_memory;
+#[path = "wow64_graphics_gate.rs"]
+mod graphics_gate;
 #[path = "wow64_native_vk.rs"] mod native_vk;
 #[path = "unix_graphics_relay.rs"] pub(crate) mod graphics_relay;
 #[cfg(test)] #[path = "../tests/pci_parity.rs"] mod pci_tests;
@@ -37,11 +37,11 @@ struct Handle {
 struct Allocation { offset: u32, bytes: u32, reserved: u32, owner: u32 }
 struct Context {
     native: usize, pool: u64, id: u32, refs: u32, ranges: [Allocation; MAX_ALLOCS],
-    bokeh: Vec<bokeh::Alias>,
+    graphics_memory: Vec<graphics_memory::Alias>,
 }
 impl Default for Context {
     fn default() -> Self { Self { native: 0, pool: 0, id: 0, refs: 0,
-        ranges: [Allocation::default(); MAX_ALLOCS], bokeh: Vec::new() } }
+        ranges: [Allocation::default(); MAX_ALLOCS], graphics_memory: Vec::new() } }
 }
 struct State {
     ready: bool, generation: u32, handles: Vec<Handle>, contexts: Vec<Context>,
@@ -124,10 +124,10 @@ impl State {
         if previous != value { native("cuCtxPushCurrent_v2", &[value as u64])?; }
         self.active = Some(ctx);
         let mut result = Ok(());
-        while let Some(alias) = self.contexts[ctx].bokeh.last_mut() {
+        while let Some(alias) = self.contexts[ctx].graphics_memory.last_mut() {
             result = alias.close();
             if result.is_err() { break; }
-            self.contexts[ctx].bokeh.pop();
+            self.contexts[ctx].graphics_memory.pop();
         }
         if result.is_ok() && self.contexts[ctx].pool != 0 {
             result = native("cuMemFree_v2", &[self.contexts[ctx].pool]);
@@ -230,12 +230,6 @@ impl State {
         if op == C32_NATIVE_VK_PAIR {
             return self.native_vk_pair(a);
         }
-        if op == C32_BOKEH_IMPORT_OUTPUT {
-            return self.import_bokeh_output(a);
-        }
-        if matches!(op, C32_BOKEH_IMPORT | C32_BOKEH_IMPORT_GATE) {
-            return self.import_bokeh(op, a);
-        }
         self.prepare()?;
         let x = a.map(u64::from);
         match op {
@@ -335,15 +329,18 @@ unsafe extern "C" fn dispatch32(pointer: *mut c_void) -> i32 {
     if !call.valid() { return BAD; }
     if call.opcode == HELLO { call.result = 0; return 0; } // No backend or HIP load.
     // The retired operation is a tombstone, never a UUID or native request.
-    if call.opcode == C32_RESERVED_59 { call.result = UNSUPPORTED; return 0; }
+    if matches!(call.opcode, C32_RESERVED_59 | C32_RESERVED_67 | C32_RESERVED_71 | C32_RESERVED_74) {
+        call.result = UNSUPPORTED;
+        return 0;
+    }
     if call.opcode == C32_DEVICE_ATTR && matches!(call.args[1], 50 | 33 | 34) {
         call.result = pci_attribute(&call.args);
         return 0;
     }
     if !crate::unix_wrappers::enabled() { call.result = UNSUPPORTED; return 0; }
     // The return worker must not stall unrelated WoW64 work on the state lock.
-    if call.opcode == C32_BOKEH_WAIT_RETURN {
-        call.result = bokeh::wait_return(call.args[0]).err().unwrap_or(0);
+    if call.opcode == C32_GRAPHICS_WAIT_RETURN {
+        call.result = graphics_memory::wait_return(call.args[0]).err().unwrap_or(0);
         return 0;
     }
     call.result = match STATE.get_or_init(|| Mutex::new(State::default())).lock() {

@@ -1,40 +1,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Private D3D10 staging imports for JC2. The copy-free pitched Bokeh
-//! binding remains limited to its original read-only layout.
-use super::{bokeh_gate::Gate, ops::ArrayDescriptor, *};
+//! Vulkan memory imported by the D3D10 and D3D11 graphics relays.
+use super::{graphics_gate::Gate, *};
 use std::{fmt, fs::{File, OpenOptions}, io::Write, os::unix::fs::OpenOptionsExt};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 const BYTES: usize = 640 * 400 * 4;
 const PITCH: u32 = 640 * 4;
 const EXTENT: u64 = 1 << 20;
-const WATER_SMALL: u32 = 1 << 20;
-const WATER_LARGE: u32 = 1 << 22;
+const SMALL_TEXTURE: u32 = 1 << 20;
+const LARGE_TEXTURE: u32 = 1 << 22;
 
 fn share_bytes(bytes: u32) -> Result<(usize, u64), i32> {
     match bytes {
         0 => Ok((BYTES, EXTENT)),
-        WATER_SMALL | WATER_LARGE if async_enabled() => Ok((bytes as usize, bytes as u64)),
+        SMALL_TEXTURE | LARGE_TEXTURE => Ok((bytes as usize, bytes as u64)),
         _ => Err(UNSUPPORTED),
     }
 }
 
-pub(super) fn without_oracle() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| [("SteamAppId", "8190"), ("ZLUDA_WINE_BOKEH_FLAG", "1"),
-        ("ZLUDA_WINE_BOKEH_RETURN", "1"), ("ZLUDA_WINE_BOKEH_ORACLE", "0")]
-        .iter().all(|&(key, value)| std::env::var_os(key).is_some_and(|actual| actual == value)))
-}
 const FAILED: i32 = 999;
 const RETURN_SLOTS: usize = 256;
-
-pub(super) fn async_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| [("SteamAppId", "8190"), ("ZLUDA_WINE_BOKEH_SHARE", "1"),
-        ("ZLUDA_WINE_BOKEH_FLAG", "1"), ("ZLUDA_WINE_BOKEH_RETURN", "1"), ("ZLUDA_WINE_BOKEH_ASYNC", "1")]
-        .iter().all(|&(key, value)| std::env::var_os(key).is_some_and(|actual| actual == value)))
-}
 
 pub(super) struct ReturnEvent {
     token: u32,
@@ -115,37 +101,14 @@ pub(super) fn wait_for_producer(
 }
 
 pub(super) unsafe fn wait_return(token: u32) -> Answer {
-    let job = take_return_event(token)?;
-    let deadline = Instant::now() + Duration::from_millis(250);
-    let status = (job.set_device)(job.device);
-    if status != 0 {
-        (job.destroy)(job.event);
-        return Err(FAILED);
-    }
-    let mut result = loop {
-        let status = (job.query)(job.event);
-        if status != HIP_ERROR_NOT_READY || Instant::now() >= deadline { break status; }
-        std::thread::sleep(Duration::from_micros(50));
-    };
-    if result == HIP_ERROR_NOT_READY && async_enabled() {
-        // Exceptional recovery runs on the return worker only. Never signal
-        // Vulkan until HIP has confirmed the shared memory is idle.
-        let wait: unsafe extern "C" fn(usize) -> i32 = std::mem::transmute(
-            crate::unix_wrappers::symbol(b"hipEventSynchronize\0").map_err(|_| FAILED)?);
-        result = wait(job.event);
-    }
-    let destroyed = (job.destroy)(job.event);
-    // A completed event authorizes the Vulkan handoff even if HIP refuses to
-    // destroy the event. Cleanup cannot revoke the observed memory ordering.
-    if result == 0 && (destroyed == 0 || async_enabled()) { Ok(()) } else { Err(FAILED) }
+    wait_native_return(token, || ())
 }
 
 pub(super) struct ImportLog(Option<File>);
 
 impl ImportLog {
     pub(super) fn open() -> Self {
-        let path = std::env::var_os("ZLUDA_WINE_BOKEH_IMPORT_LOG")
-            .or_else(|| std::env::var_os("ZLUDA_WINE_GRAPHICS_RELAY_LOG"));
+        let path = std::env::var_os("ZLUDA_WINE_GRAPHICS_RELAY_LOG");
         Self(path.and_then(|mut path| {
             if !std::path::Path::new(&path).is_absolute() { return None; }
             path.push(format!(".{}", std::process::id()));
@@ -157,8 +120,8 @@ impl ImportLog {
 
     pub(super) fn record(&self, stage: &str, status: i32, fields: fmt::Arguments<'_>) {
         if let Some(mut file) = self.0.as_ref() {
-            let row = format!("BOKEH_IMPORT stage={stage} status={status} {fields}\n");
-            let _ = file.write_all(row.as_bytes());
+            let row = format!("GRAPHICS_RELAY stage={stage} status={status} {fields}\n");
+            let _ = file.write(row.as_bytes());
         }
     }
 
@@ -294,12 +257,6 @@ impl Hip {
     }
 }
 
-struct Binding {
-    texture: u64,
-    descriptor: ArrayDescriptor,
-    original: u64,
-}
-
 pub(super) struct Alias {
     hip: Hip,
     imported: usize,
@@ -307,11 +264,7 @@ pub(super) struct Alias {
     pub(super) offset: u32,
     pci: u32,
     bytes: usize,
-    extent: u64,
     read_write: bool,
-    compared: bool,
-    used: bool,
-    binding: Option<Binding>,
     readback: Vec<u8>,
     pub(super) gate: Option<Gate>,
     output: Option<Output>,
@@ -326,40 +279,30 @@ impl Alias {
         let hip = log.result("payload.resolve", Hip::load(log))?;
         log.result("device.verify", hip.verify_device(pci, Some(log)))?;
         let mut readback = Vec::new();
-        log.result("payload.readback", readback.try_reserve_exact(bytes).map_err(|_| OOM))?;
-        readback.resize(bytes, 0);
+        if graphics_oracle() {
+            log.result("payload.readback", readback.try_reserve_exact(bytes).map_err(|_| OOM))?;
+            readback.resize(bytes, 0);
+        }
         let (imported, mapped) = hip.import_external(fd.as_raw_fd(), extent, "payload", log)?;
         Ok(Self {
-            hip, imported, mapped, offset, pci, bytes, extent, read_write, compared: false, used: false,
-            binding: None, readback, gate: None, output: None, native_vk: None,
+            hip, imported, mapped, offset, pci, bytes, read_write,
+            readback, gate: None, output: None, native_vk: None,
         })
     }
 
     unsafe fn compare(&mut self, reference: u32) -> Answer {
-        if self.compared || self.binding.is_some() || reference == 0
-            || reference.checked_add(self.bytes as u32).is_none()
-        {
+        if !graphics_oracle() || reference == 0 || reference.checked_add(self.bytes as u32).is_none() {
             return Err(INVALID);
         }
         self.hip.verify_device(self.pci, None)?;
-        let source = match &self.gate {
-            Some(gate) => gate.comparison_address()?,
-            None => self.mapped,
-        };
-        if (self.hip.read)(self.readback.as_mut_ptr(), source, self.bytes, 2) != 0 {
+        let gate = self.gate.as_mut().ok_or(INVALID)?;
+        let source = gate.comparison_address()?;
+        if (self.hip.read)(self.readback.as_mut_ptr(), source, self.bytes, 2) != 0 ||
+            std::slice::from_raw_parts(ptr::<u8>(reference), self.bytes) != self.readback.as_slice()
+        {
             return Err(FAILED);
         }
-        // The saved relay rows and the copied GPU input use identical packed
-        // four-byte pixels. Compare every channel and every pixel.
-        if std::slice::from_raw_parts(ptr::<u8>(reference), self.bytes) != self.readback.as_slice() {
-            return Err(FAILED);
-        }
-        if let Some(gate) = &mut self.gate {
-            gate.compared();
-        } else {
-            self.compared = true;
-            self.used = false;
-        }
+        gate.compared();
         Ok(())
     }
 
@@ -377,7 +320,7 @@ impl Alias {
         self.read_write && self.gate.as_ref().is_some_and(|gate| gate.active())
     }
 
-    pub(super) fn requires_bokeh_launch(&self) -> bool {
+    pub(super) fn requires_gated_launch(&self) -> bool {
         !self.read_write && self.gate.as_ref().is_some_and(|gate| gate.active())
     }
 
@@ -387,51 +330,7 @@ impl Alias {
         gate.confirm_input(stream)
     }
 
-    pub(super) unsafe fn bind(
-        &mut self, texture: u64, offset: u32, pitch: u32, row: usize, span: usize,
-        descriptor: &ArrayDescriptor, original: u64,
-    ) -> Result<bool, i32> {
-        if !self.compared || offset != self.offset {
-            return Ok(false);
-        }
-        if pitch != PITCH || row != PITCH as usize || span != BYTES
-            || self.binding.as_ref().is_some_and(|bound| bound.texture != texture)
-        {
-            return Err(UNSUPPORTED);
-        }
-        native("cuTexRefSetAddress2D_v3", &[texture, address(descriptor), self.mapped, pitch as u64])?;
-        self.binding = Some(Binding { texture, descriptor: *descriptor, original });
-        self.used = true;
-        Ok(true)
-    }
-
-    pub(super) fn unbound(&mut self, texture: u64) {
-        if self.binding.as_ref().is_some_and(|bound| bound.texture == texture) {
-            self.binding = None;
-        }
-    }
-
-    unsafe fn return_to_producer(&mut self, require_comparison: bool) -> Result<bool, i32> {
-        if let Some(gate) = &mut self.gate {
-            gate.finish(require_comparison)?;
-            return Ok(true);
-        }
-        if !self.compared { return Err(INVALID); }
-        native("cuCtxSynchronize", &[])?;
-        if let Some(bound) = &self.binding {
-            native("cuTexRefSetAddress2D_v3", &[
-                bound.texture, address(&bound.descriptor), bound.original, PITCH as u64,
-            ])?;
-        }
-        self.binding = None;
-        self.compared = false;
-        Ok(std::mem::take(&mut self.used))
-    }
-
     pub(super) unsafe fn close(&mut self) -> Answer {
-        if self.compared || self.binding.is_some() {
-            return Err(FAILED);
-        }
         self.hip.verify_device(self.pci, None)?;
         if let Some(pair) = &mut self.native_vk {
             // Early teardown can leave a released epoch without an acquire.
@@ -441,7 +340,6 @@ impl Alias {
             if let Some(gate) = &mut self.gate { gate.abandon_after_context_sync(); }
         }
         if let Some(output) = &mut self.output {
-            if self.native_vk.is_none() { native("cuCtxSynchronize", &[])?; }
             if output.mapped != 0 {
                 if (self.hip.free)(output.mapped) != 0 { return Err(FAILED); }
                 output.mapped = 0;
@@ -466,7 +364,6 @@ impl Alias {
 
 impl State {
     pub(super) unsafe fn native_vk_pair(&mut self, args: &[u32; 16]) -> Answer {
-        if !native_vk_enabled() || !async_enabled() { return Err(UNSUPPORTED); }
         self.prepare()?;
         self.current_context()?;
         let offset = args[0];
@@ -476,18 +373,18 @@ impl State {
             let request = std::ptr::read_unaligned(ptr::<VkPairRequest>(args[2]));
             return self.prepare_native_pair(offset, request, args[3]);
         }
-        let alias = self.context_mut().bokeh.iter_mut().find(|alias| alias.offset == offset)
+        let alias = self.context_mut().graphics_memory.iter_mut().find(|alias| alias.offset == offset)
             .ok_or(INVALID_HANDLE)?;
         let pair = alias.native_vk.as_mut().ok_or(INVALID_HANDLE)?;
         let epoch = args[2];
         match args[1] {
             NATIVE_VK_RELEASE => pair.release(epoch),
             NATIVE_VK_POST => {
-                let polls = alias.gate.as_ref().and_then(|gate| gate.poll_record(epoch));
+                let polls = alias.gate.as_ref().and_then(|gate| gate.poll_record(epoch, false));
                 pair.post(epoch, args[3], polls)
             }
             NATIVE_VK_ACQUIRE => pair.acquire(epoch, true),
-            NATIVE_VK_CHECK if !without_oracle() => pair.check(epoch, args[3]),
+            NATIVE_VK_CHECK if graphics_oracle() => pair.check(epoch, args[3]),
             _ => Err(INVALID),
         }
     }
@@ -509,7 +406,7 @@ impl State {
         { return Err(UNSUPPORTED); }
         let destination = self.translate(offset, bytes as u32)?;
         self.translate(request.output_offset, bytes as u32)?;
-        let aliases = &mut self.context_mut().bokeh;
+        let aliases = &mut self.context_mut().graphics_memory;
         if aliases.len() >= 3 || aliases.iter().any(|alias| alias.offset == offset || !read_write && !alias.read_write) {
             return Err(UNSUPPORTED);
         }
@@ -519,7 +416,7 @@ impl State {
             native_vk::Pair::new(&request.client.map(u64::from), request.images, extent))?;
         let mut alias = Alias::import(input, offset, pci, bytes, extent, read_write, &log)?;
         let result = (|| {
-            alias.gate = Some(Gate::import(&flag, destination, alias.hip, bytes, read_write && !without_oracle(), async_enabled(), &log)?);
+            alias.gate = Some(Gate::import(&flag, destination, alias.hip, bytes, read_write && graphics_oracle(), true, &log)?);
             let (imported, mapped) = alias.hip.import_external(output.as_raw_fd(), extent, "output", &log)?;
             alias.output = Some(Output { offset: request.output_offset, imported, mapped });
             Ok(())
@@ -534,92 +431,15 @@ impl State {
         Ok(())
     }
 
-    pub(super) unsafe fn import_bokeh_output(&mut self, args: &[u32; 16]) -> Answer {
-        let fd = i32::try_from(args[0]).ok().filter(|fd| *fd >= 3).ok_or(INVALID)?;
-        let fd = OwnedFd::from_raw_fd(fd);
-        if !async_enabled() { return Err(UNSUPPORTED); }
-        self.prepare()?;
-        self.current_context()?;
-        let alias = self.context().bokeh.iter().find(|alias| alias.offset==args[1] && alias.pci==args[3])
+    pub(super) unsafe fn graphics_operation(&mut self, op: u32, args: &[u32; 16]) -> Answer {
+        let index = self.context().graphics_memory.iter().position(|alias| alias.offset == args[0])
             .ok_or(INVALID_HANDLE)?;
-        let bytes = alias.bytes as u32;
-        if alias.read_write != (args[1] == args[2]) || alias.gate.is_none() || alias.output.is_some() {
-            return Err(INVALID);
-        }
-        self.translate(args[2], bytes)?;
-        let alias = self.context_mut().bokeh.iter_mut().find(|alias| alias.offset==args[1]).ok_or(INVALID_HANDLE)?;
-        let log = ImportLog::open();
-        alias.hip.verify_device(alias.pci, Some(&log))?;
-        let (imported, mapped) = alias.hip.import_external(fd.as_raw_fd(), alias.extent, "output", &log)?;
-        alias.output = Some(Output { offset: args[2], imported, mapped });
-        Ok(())
-    }
-
-    pub(super) unsafe fn import_bokeh(&mut self, op: u32, args: &[u32; 16]) -> Answer {
-        if std::env::var_os("ZLUDA_WINE_BOKEH_SHARE").is_none_or(|value| value != "1") ||
-            op == C32_BOKEH_IMPORT_GATE && (
-                !std::env::var_os("ZLUDA_WINE_BOKEH_FLAG").is_some_and(|value| value == "1") ||
-                !std::env::var_os("SteamAppId").is_some_and(|value| value == "8190"))
-        {
-            return Err(UNSUPPORTED);
-        }
-        let log = if op == C32_BOKEH_IMPORT_GATE { ImportLog::open() } else { ImportLog(None) };
-        log.record("begin", 0, format_args!("payload_fd={} pool_offset={} bdf={:08x} flag_fd={}",
-            args[0], args[1], args[2], args[3]));
-        let owned_fd = |value| i32::try_from(value).ok().filter(|&fd| fd >= 3)
-            .map(|fd| OwnedFd::from_raw_fd(fd));
-        let payload = owned_fd(args[0]);
-        let flag = if op == C32_BOKEH_IMPORT_GATE && args[3] != args[0] {
-            owned_fd(args[3])
-        } else { None };
-        if op == C32_BOKEH_IMPORT_GATE && (flag.is_none() || args[2] == 0) {
-            log.record("arguments", UNSUPPORTED, format_args!(""));
-            return Err(UNSUPPORTED);
-        }
-        log.result("context.prepare", self.prepare())?;
-        log.result("context.current", self.current_context())?;
-        let offset = args[1];
-        let read_write = args[4] != 0;
-        let (bytes, extent) = log.result("layout", share_bytes(args[4]))?;
-        if read_write && op != C32_BOKEH_IMPORT_GATE { return Err(UNSUPPORTED); }
-        let destination = log.result("context.translate", self.translate(offset, bytes as u32))?;
-        if !async_enabled() && self.contexts.iter().any(|context| !context.bokeh.is_empty()) {
-            return Err(UNSUPPORTED);
-        }
-        let aliases = &mut self.context_mut().bokeh;
-        if aliases.len() >= if async_enabled() { 3 } else { 1 } ||
-            aliases.iter().any(|alias| alias.offset == offset || !read_write && !alias.read_write) {
-            log.record("context.resource_exists", UNSUPPORTED, format_args!(""));
-            return Err(UNSUPPORTED);
-        }
-        aliases.try_reserve(1).map_err(|_| OOM)?;
-        let payload = log.result("arguments.payload_fd", payload.ok_or(INVALID))?;
-        let mut alias = log.result("payload.import",
-            Alias::import(payload, offset, args[2], bytes, extent, read_write, &log))?;
-        if let Some(fd) = flag {
-            match log.result("flag.import", Gate::import(&fd, destination, alias.hip, bytes, read_write && !without_oracle(), async_enabled(), &log)) {
-                Ok(gate) => alias.gate = Some(gate),
-                Err(error) => {
-                    let _ = alias.close();
-                    return Err(error);
-                }
-            }
-        }
-        self.context_mut().bokeh.push(alias);
-        log.record("ready", 0, format_args!(""));
-        Ok(())
-    }
-
-    pub(super) unsafe fn bokeh_operation(&mut self, op: u32, args: &[u32; 16]) -> Answer {
-        let shared_output = op == C32_BOKEH_RETURN && args[3] != 0;
-        let index = self.context().bokeh.iter().position(|alias| alias.offset == args[0])
-            .ok_or(INVALID_HANDLE)?;
-        let bytes = self.context().bokeh[index].bytes as u32;
-        let output_source = if shared_output { self.translate(args[3], bytes)? } else { 0 };
+        let bytes = self.context().graphics_memory[index].bytes as u32;
+        let output_source = if op == C32_GRAPHICS_RETURN { self.translate(args[3], bytes)? } else { 0 };
         let context = self.context_mut();
-        let alias = &mut context.bokeh[index];
+        let alias = &mut context.graphics_memory[index];
         match op {
-            C32_BOKEH_ARM => {
+            C32_GRAPHICS_ARM => {
                 alias.hip.verify_device(alias.pci, None)?;
                 let gate = alias.gate.as_mut().ok_or(INVALID)?;
                 gate.arm(args[1])?;
@@ -632,29 +452,19 @@ impl State {
                 }
                 Ok(())
             }
-            C32_BOKEH_COMPARE => alias.compare(args[1]),
-            C32_BOKEH_RETURN if args[1] != 0 => {
-                let skip_comparison = args[2] != 0 && without_oracle();
-                let used = if shared_output {
-                    if !async_enabled() || args[2] == 0 { return Err(INVALID); }
-                    let output = alias.output.as_ref().filter(|output| output.offset == args[3]).ok_or(INVALID_HANDLE)?;
-                    alias.gate.as_mut().ok_or(INVALID)?.publish(args[2], output_source, output.mapped, !skip_comparison)?;
-                    true
-                } else {
-                    alias.return_to_producer(!skip_comparison)?
-                };
-                if args[2] != 0 {
-                    if !used || alias.gate.is_none() { return Err(INVALID); }
-                    let mut device = -1;
-                    if (alias.hip.get_device)(&mut device) != 0 || device < 0 { return Err(FAILED); }
-                    ReturnEvent::record(if args[4] == 0 { args[2] } else { args[4] }, device, 0)?;
-                }
-                write32(args[1], u32::from(used));
+            C32_GRAPHICS_COMPARE => alias.compare(args[1]),
+            C32_GRAPHICS_RETURN if args[1] != 0 && args[2] != 0 && args[4] != 0 => {
+                let output = alias.output.as_ref().filter(|out| out.offset == args[3]).ok_or(INVALID_HANDLE)?;
+                alias.gate.as_mut().ok_or(INVALID)?.publish(args[2], output_source, output.mapped, graphics_oracle())?;
+                let mut device = -1;
+                if (alias.hip.get_device)(&mut device) != 0 || device < 0 { return Err(FAILED); }
+                ReturnEvent::record(args[4], device, 0)?;
+                write32(args[1], 1);
                 Ok(())
             }
-            C32_BOKEH_CLOSE => {
+            C32_GRAPHICS_CLOSE => {
                 alias.close()?;
-                context.bokeh.swap_remove(index);
+                context.graphics_memory.swap_remove(index);
                 Ok(())
             }
             _ => Err(INVALID),
