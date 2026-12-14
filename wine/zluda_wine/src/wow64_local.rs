@@ -25,7 +25,9 @@ unsafe extern "system" fn rt_flags(dev: i32, flags: u32) -> i32 { call(C32_DARK_
 unsafe extern "system" fn rt_device(dev: i32) -> i32 { call(C32_DARK_RUNTIME, &[5, dev as u32]) }
 unsafe extern "system" fn rt_load_ext(out: *mut *mut c_void, image: *const c_void,
     a: *mut c_void, b: *mut c_void, c: u32) -> i32 {
-    if !a.is_null() || !b.is_null() || c != 0 { UNSUPPORTED } else { cuModuleLoadData(out, image) }
+    traced("dark_rt_load_ext", &[pointer(out), pointer(image), pointer(a), pointer(b), c], || {
+        if !a.is_null() || !b.is_null() || c != 0 { UNSUPPORTED } else { cuModuleLoadData(out, image) }
+    })
 }
 unsafe extern "system" fn rt_done(value: u32) { let _ = call(C32_DARK_RUNTIME, &[7, value]); }
 unsafe extern "system" fn rt_load_header(image: *const c_void, out: *mut *mut c_void,
@@ -88,14 +90,16 @@ unsafe extern "system" fn storage_delete(mut ctx: *mut c_void, key: *mut c_void)
     0
 }
 unsafe extern "system" fn storage_get(out: *mut *mut c_void, mut ctx: *mut c_void, key: *mut c_void) -> i32 {
-    if out.is_null() { return INVALID; }
-    let result = storage_context(&mut ctx);
-    if result != 0 { return result; }
-    let storage = STORAGE.lock();
-    let Some(entry) = storage.iter().find(|entry| entry.used && entry.ctx == ctx as usize && entry.key == key as usize)
-        else { return INVALID; };
-    *out = entry.value as *mut c_void;
-    0
+    traced("dark_storage_get", &[pointer(out), pointer(ctx), pointer(key)], || {
+        if out.is_null() { return INVALID; }
+        let result = storage_context(&mut ctx);
+        if result != 0 { return result; }
+        let storage = STORAGE.lock();
+        let Some(entry) = storage.iter().find(|entry| entry.used && entry.ctx == ctx as usize && entry.key == key as usize)
+            else { return INVALID; };
+        *out = entry.value as *mut c_void;
+        0
+    })
 }
 pub(super) unsafe fn storage_destroy(ctx: *mut c_void) {
     let mut callbacks = [Entry::default(); 128];
