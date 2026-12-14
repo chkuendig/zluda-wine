@@ -434,10 +434,7 @@ unsafe fn finish_shared_input(r: &mut Resource) -> Answer {
     let token = RETURN_TOKEN.fetch_update(Relaxed, Relaxed, |value| value.checked_add(1)).map_err(|_| UNKNOWN)?;
     cuda(C32_GRAPHICS_RETURN, &[r.device, pointer(&mut used), epoch, r.device, token, u32::from(d3d10_copy::output(r.flags))])?;
     if used != 0 {
-        if let Err(error) = cuda(C32_NATIVE_VK_PAIR, &[r.device, NATIVE_VK_POST, epoch, token]) {
-            let _ = call(C32_GRAPHICS_WAIT_RETURN, &[token]);
-            return Err(error);
-        }
+        cuda(C32_NATIVE_VK_PAIR, &[r.device, NATIVE_VK_POST, epoch, token])?;
     }
     traced("d3d10_relay_return", &[r.index, epoch, used, token], || 0);
     r.shared.as_mut().ok_or(UNKNOWN)?.return_token = if used == 0 { 0 } else { token };
@@ -611,8 +608,10 @@ unsafe fn batch(count:u32,resources:*mut *mut c_void,unmap:bool)->Answer{
                 if r.layout.texture && !r.shared_unavailable {
                     match prepare_native_vk(r) {
                         Ok(()) => (),
-                        Err(UNSUPPORTED) => r.shared_unavailable = true,
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            traced("d3d10_relay_prepare_refused", &[r.index, r.layout.bytes], || error);
+                            r.shared_unavailable = true;
+                        }
                     }
                 }
                 Ok(())

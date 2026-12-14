@@ -602,6 +602,14 @@ impl Pair {
         }
         let device = &self.vk.device;
         let i = Self::slot(epoch);
+        if i == 0 && self.seed_submitted {
+            // A registration seed may have timed out without cancelling
+            // its submitted command. Slot zero cannot reset it while live.
+            if !vk_result(device.get_fence_status(self.seed_fence))? {
+                vk_result(device.wait_for_fences(&[self.seed_fence], true, RING_WAIT_NS))?;
+            }
+            self.seed_submitted = false;
+        }
         let slot = &self.slots[i];
         if slot.epoch != 0 {
             if !slot.delivery_submitted { return Err(INVALID); }
@@ -652,10 +660,20 @@ impl Pair {
     }
 
     pub(super) fn post(&mut self, epoch: u32, token: u32, polls: Option<PollRecord>) -> Answer {
-        if self.epoch != epoch || self.posted.checked_add(1) != Some(epoch) || token == 0 {
-            return Err(INVALID);
+        let result = if self.epoch != epoch || self.posted.checked_add(1) != Some(epoch) || token == 0 {
+            Err(INVALID)
+        } else {
+            self.worker.as_ref().ok_or(FAILED).and_then(|worker| worker.post(ReturnJob { epoch, token, polls }))
+        };
+        if result.is_err() {
+            // No queue wait was submitted for this unaccepted token. Revoke
+            // and quarantine its backing without blocking the caller on HIP.
+            if let Some(polls) = polls { unsafe { polls.revoke(); } }
+            if let Some(worker) = &self.worker { worker.state.failed.store(true, Ordering::Release); }
+            self.safe_to_destroy = false;
+            abandon_return(token);
+            return result;
         }
-        self.worker.as_ref().ok_or(FAILED)?.post(ReturnJob { epoch, token, polls })?;
         self.posted = epoch;
         Ok(())
     }

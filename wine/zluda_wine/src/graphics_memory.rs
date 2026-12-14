@@ -104,10 +104,6 @@ pub(super) unsafe fn stream_is_capturing(stream: usize) -> Result<bool, i32> {
     Ok(state != 0)
 }
 
-pub(super) unsafe fn wait_return(token: u32) -> Answer {
-    wait_native_return(token, || ())
-}
-
 pub(super) struct ImportLog(Option<File>);
 
 impl ImportLog {
@@ -351,6 +347,27 @@ impl Alias {
 }
 
 impl State {
+    pub(super) unsafe fn order_graphics_launch(&mut self, stream: usize) -> Answer {
+        if stream == 0 {
+            return self.complete_nondefault_graphics();
+        }
+        if self.context().graphics_memory.iter().any(Alias::uses_default_stream) {
+            // The old graphics API arms Map work on the legacy stream. Finish
+            // that input before letting a different stream consume it.
+            native("cuCtxSynchronize", &[])?;
+            self.context_mut().graphics_nondefault_work = true;
+        }
+        Ok(())
+    }
+
+    unsafe fn complete_nondefault_graphics(&mut self) -> Answer {
+        if self.context().graphics_nondefault_work {
+            native("cuCtxSynchronize", &[])?;
+            self.context_mut().graphics_nondefault_work = false;
+        }
+        Ok(())
+    }
+
     pub(super) unsafe fn native_vk_pair(&mut self, args: &[u32; 16]) -> Answer {
         self.prepare()?;
         self.current_context()?;
@@ -439,6 +456,9 @@ impl State {
             .ok_or(INVALID_HANDLE)?;
         let bytes = self.context().graphics_memory[index].bytes as u32;
         let output_source = if op == C32_GRAPHICS_RETURN { self.translate(args[3], bytes)? } else { 0 };
+        if op == C32_GRAPHICS_RETURN && !self.context().graphics_memory[index].suspended {
+            self.complete_nondefault_graphics()?;
+        }
         let context = self.context_mut();
         let alias = &mut context.graphics_memory[index];
         match op {

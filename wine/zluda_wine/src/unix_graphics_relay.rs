@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Native CUDA array adapters for the shared Vulkan flag and return timeline.
-use super::{graphics_memory::{stream_is_capturing, wait_native_return, Hip, ImportLog, ReturnEvent}, graphics_gate::Gate, native_vk::Pair, *};
+use super::{graphics_memory::{stream_is_capturing, Hip, ImportLog, ReturnEvent}, graphics_gate::Gate, native_vk::Pair, *};
 use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_relay_protocol as relay};
 use std::{
     collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, AtomicU64, Ordering},
@@ -9,6 +9,14 @@ use std::{
 
 const FAILED: i32 = 999;
 const DEVICE_MEMORY: CUmemorytype = CUmemorytype(2);
+type Stream = (u64, std::thread::ThreadId);
+
+fn order_stream_change(previous: Option<Stream>, next: Stream, synchronize: impl FnOnce() -> Answer) -> Answer {
+    if previous.is_some_and(|(stream, owner)| stream != next.0 || stream == 2 && owner != next.1) {
+        synchronize()?;
+    }
+    Ok(())
+}
 
 struct Resource {
     pair: Pair,
@@ -22,8 +30,8 @@ struct Resource {
     width: u32,
     height: u32,
     epoch: u32,
-    stream: Option<(u64, std::thread::ThreadId)>,
-    previous_stream: Option<(u64, std::thread::ThreadId)>,
+    stream: Option<Stream>,
+    previous_stream: Option<Stream>,
     suspended: bool,
     seed_available: bool,
     oracle: bool,
@@ -159,14 +167,7 @@ impl Resource {
     }
 
     unsafe fn upload(&mut self, stream: u64, reference: u64) -> Answer {
-        let thread = std::thread::current().id();
-        // A marker miss can consume its snapshot before the graphics queue
-        // reaches the new epoch. Keep the copies and CUDA consumer ordered on
-        // the same stream as the preceding epoch even in that case.
-        if self.previous_stream.is_some_and(|(old, owner)| old != stream || stream == 2 && owner != thread) {
-            return Err(UNSUPPORTED);
-        }
-        self.stream = Some((stream, thread));
+        self.stream = Some((stream, std::thread::current().id()));
         let gate = self.gate.as_mut().ok_or(FAILED)?;
         if self.epoch == 1 && self.seed_available {
             gate.seed_on(self.input.1, stream)?;
@@ -196,10 +197,9 @@ impl Resource {
     }
 
     unsafe fn return_epoch(&mut self, stream: u64, publish: bool) -> Result<u32, i32> {
-        let (mapped_stream, thread) = self.stream.ok_or(INVALID)?;
-        if stream != mapped_stream || (stream == 2 && thread != std::thread::current().id()) {
-            return Err(UNSUPPORTED);
-        }
+        let mapped = self.stream.ok_or(INVALID)?;
+        let current = (stream, std::thread::current().id());
+        order_stream_change(Some(mapped), current, || native("cuCtxSynchronize", &[]))?;
         if publish { self.array_copy(stream, false)?; }
         let gate = self.gate.as_mut().ok_or(FAILED)?;
         if publish {
@@ -212,12 +212,9 @@ impl Resource {
         let mut device = -1i32;
         native("cuCtxGetDevice", &[mutable(&mut device)])?;
         ReturnEvent::record(token, device, stream as usize)?;
-        if let Err(error) = self.pair.post(self.epoch, token, gate.poll_record(self.epoch, true)) {
-            let _ = wait_native_return(token, || ());
-            return Err(error);
-        }
+        self.pair.post(self.epoch, token, gate.poll_record(self.epoch, true))?;
         if self.oracle { self.pair.check(self.epoch, token)?; }
-        self.previous_stream = self.stream;
+        self.previous_stream = Some(current);
         self.stream = None;
         Ok(token)
     }
@@ -290,6 +287,10 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
                 call.args[2] = 0;
                 return Ok(());
             }
+            // A miss may restore a snapshot written by the preceding stream.
+            // Order a stream or per-thread owner change before releasing Vulkan.
+            order_stream_change(resource.previous_stream, (a, std::thread::current().id()),
+                || native("cuCtxSynchronize", &[]))?;
             let epoch = resource.epoch.checked_add(1).ok_or(FAILED)?;
             if resource.pair.release(epoch)? {
                 resource.epoch = epoch;
@@ -354,5 +355,26 @@ pub(crate) fn blocks_context_destroy(call: &unixlib::Call) -> bool {
         PRIMARY_RELEASE | PRIMARY_RELEASE_V2 | PRIMARY_RESET | PRIMARY_RESET_V2 =>
             RESOURCES.lock().map_or(true, |resources| !resources.is_empty()),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn only_stream_or_per_thread_owner_changes_wait() {
+        let this = std::thread::current().id();
+        let other = std::thread::spawn(|| std::thread::current().id()).join().unwrap();
+        let waits = Cell::new(0);
+        let sync = || { waits.set(waits.get() + 1); Ok(()) };
+        order_stream_change(None, (2, this), sync).unwrap();
+        order_stream_change(Some((0, this)), (0, other), sync).unwrap();
+        order_stream_change(Some((2, this)), (2, this), sync).unwrap();
+        assert_eq!(waits.get(), 0);
+        order_stream_change(Some((0, this)), (44, this), sync).unwrap();
+        order_stream_change(Some((2, this)), (2, other), sync).unwrap();
+        assert_eq!(waits.get(), 2);
     }
 }

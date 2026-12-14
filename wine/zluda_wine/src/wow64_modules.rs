@@ -186,9 +186,7 @@ impl State {
         for (i, global) in self.handles[module].globals.iter().enumerate() {
             params[nargs + 1 + i] = address(&global.offset) as usize;
         }
-        if stream != 0 && self.context().graphics_memory.iter().any(|alias| alias.uses_default_stream()) {
-            return Err(UNSUPPORTED);
-        }
+        self.order_graphics_launch(stream)?;
         native("cuLaunchKernel", &[self.handles[h].native as u64,
             dimensions[0] as u64, dimensions[1] as u64, dimensions[2] as u64,
             dimensions[3] as u64, dimensions[4] as u64, dimensions[5] as u64,

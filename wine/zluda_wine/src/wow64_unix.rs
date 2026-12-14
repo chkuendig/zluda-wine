@@ -38,10 +38,11 @@ struct Allocation { offset: u32, bytes: u32, reserved: u32, owner: u32 }
 struct Context {
     native: usize, pool: u64, id: u32, refs: u32, ranges: [Allocation; MAX_ALLOCS],
     graphics_memory: Vec<graphics_memory::Alias>,
+    graphics_nondefault_work: bool,
 }
 impl Default for Context {
     fn default() -> Self { Self { native: 0, pool: 0, id: 0, refs: 0,
-        ranges: [Allocation::default(); MAX_ALLOCS], graphics_memory: Vec::new() } }
+        ranges: [Allocation::default(); MAX_ALLOCS], graphics_memory: Vec::new(), graphics_nondefault_work: false } }
 }
 struct State {
     ready: bool, generation: u32, handles: Vec<Handle>, contexts: Vec<Context>,
@@ -338,11 +339,6 @@ unsafe extern "C" fn dispatch32(pointer: *mut c_void) -> i32 {
         return 0;
     }
     if !crate::unix_wrappers::enabled() { call.result = UNSUPPORTED; return 0; }
-    // The return worker must not stall unrelated WoW64 work on the state lock.
-    if call.opcode == C32_GRAPHICS_WAIT_RETURN {
-        call.result = graphics_memory::wait_return(call.args[0]).err().unwrap_or(0);
-        return 0;
-    }
     call.result = match STATE.get_or_init(|| Mutex::new(State::default())).lock() {
         Ok(mut state) => state.dispatch(call.opcode, &call.args).err().unwrap_or(0),
         Err(_) => 999,

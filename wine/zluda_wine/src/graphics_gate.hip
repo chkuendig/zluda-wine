@@ -48,7 +48,7 @@ extern "C" __global__ void copy_shared_input(
     }
 }
 
-// Runs behind the original game kernel in its legacy default stream. If the
+// Runs after the game's producer is ordered on the chosen HIP stream. If the
 // bounded input wait expired, keep the previous complete shared output.
 extern "C" __global__ void publish_shared_output(
     const unsigned int* completed, unsigned int epoch,
