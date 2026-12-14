@@ -326,8 +326,7 @@ impl Alias {
 
     pub(super) unsafe fn enqueue_gate(&mut self, stream: usize) -> Answer {
         let gate = self.gate.as_mut().ok_or(INVALID)?;
-        gate.enqueue(self.mapped, stream)?;
-        gate.confirm_input(stream)
+        gate.enqueue(self.mapped, stream)
     }
 
     pub(super) unsafe fn close(&mut self) -> Answer {
@@ -380,7 +379,7 @@ impl State {
         match args[1] {
             NATIVE_VK_RELEASE => pair.release(epoch),
             NATIVE_VK_POST => {
-                let polls = alias.gate.as_ref().and_then(|gate| gate.poll_record(epoch, false));
+                let polls = alias.gate.as_ref().and_then(|gate| gate.poll_record(epoch, !graphics_oracle()));
                 pair.post(epoch, args[3], polls)
             }
             NATIVE_VK_ACQUIRE => pair.acquire(epoch, true),
@@ -416,7 +415,7 @@ impl State {
             native_vk::Pair::new(&request.client.map(u64::from), request.images, extent))?;
         let mut alias = Alias::import(input, offset, pci, bytes, extent, read_write, &log)?;
         let result = (|| {
-            alias.gate = Some(Gate::import(&flag, destination, alias.hip, bytes, read_write && graphics_oracle(), true, &log)?);
+            alias.gate = Some(Gate::import(&flag, destination, alias.hip, bytes, read_write, true, true, &log)?);
             let (imported, mapped) = alias.hip.import_external(output.as_raw_fd(), extent, "output", &log)?;
             alias.output = Some(Output { offset: request.output_offset, imported, mapped });
             Ok(())
@@ -448,7 +447,6 @@ impl State {
                     // Enqueue before returning the mapped pointer to the caller.
                     gate.bind()?;
                     gate.enqueue(alias.mapped, 0)?;
-                    gate.confirm_input(0)?;
                 }
                 Ok(())
             }

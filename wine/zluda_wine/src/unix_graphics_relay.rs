@@ -23,6 +23,7 @@ struct Resource {
     height: u32,
     epoch: u32,
     stream: Option<(u64, std::thread::ThreadId)>,
+    previous_stream: Option<(u64, std::thread::ThreadId)>,
     oracle: bool,
     log: ImportLog,
 }
@@ -37,6 +38,10 @@ static TIMING: Mutex<Timing> = Mutex::new(Timing { uploads: 0, deliveries: 0, la
 pub(super) fn record_poll(matched: bool) {
     let counter = if matched { &POLL_MATCHED } else { &POLL_MISSED };
     counter.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn poll_totals() -> (u64, u64) {
+    (POLL_MATCHED.load(Ordering::Relaxed), POLL_MISSED.load(Ordering::Relaxed))
 }
 
 struct Timing {
@@ -57,10 +62,10 @@ fn sample_timing(operation: u64, log: &ImportLog) {
     if timing.last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1)) {
         timing.last = Some(now);
         if let Ok(epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            let (ready, missed) = poll_totals();
             log.record("array.sample", 0, format_args!(
                 "realtime_ns={} uploads={} deliveries={} marker_ready={} marker_timeout={}",
-                epoch.as_nanos(), timing.uploads, timing.deliveries,
-                POLL_MATCHED.load(Ordering::Relaxed), POLL_MISSED.load(Ordering::Relaxed)));
+                epoch.as_nanos(), timing.uploads, timing.deliveries, ready, missed));
         }
     }
 }
@@ -95,12 +100,13 @@ impl Resource {
         hip.verify_device(pci, Some(&log))?;
         let mut resource = Self { pair, hip, gate:None, input:(0,0), output:(0,0), context,
             scratch:0, array:request.array, width:image.width, height:image.height, epoch:0, stream:None,
+            previous_stream:None,
             oracle:graphics_oracle(), log };
         let result = (|| {
             native("cuMemAlloc_v2", &[mutable(&mut resource.scratch), bytes as u64])?;
             resource.input = hip.import_external(input.as_raw_fd(), extent, "payload", &resource.log)?;
             resource.output = hip.import_external(output.as_raw_fd(), extent, "output", &resource.log)?;
-            resource.gate = Some(Gate::import(&flag, resource.scratch, hip, bytes, false, true, &resource.log)?);
+            resource.gate = Some(Gate::import(&flag, resource.scratch, hip, bytes, true, false, true, &resource.log)?);
             Ok(())
         })();
         if let Err(error) = result {
@@ -133,16 +139,23 @@ impl Resource {
     }
 
     unsafe fn upload(&mut self, stream: u64, reference: u64) -> Answer {
-        self.stream = Some((stream, std::thread::current().id()));
+        let thread = std::thread::current().id();
+        // A marker miss can consume its snapshot before the graphics queue
+        // reaches the new epoch. Keep the copies and CUDA consumer ordered on
+        // the same stream as the preceding epoch even in that case.
+        if self.previous_stream.is_some_and(|(old, owner)| old != stream || stream == 2 && owner != thread) {
+            return Err(UNSUPPORTED);
+        }
+        self.stream = Some((stream, thread));
         let gate = self.gate.as_mut().ok_or(FAILED)?;
         gate.arm(self.epoch)?;
         gate.bind()?;
         gate.enqueue_on(self.input.1, stream as usize)?;
-        gate.confirm_input(stream as usize)?;
         self.array_copy(stream, true)?;
         if self.oracle {
             self.array_copy(stream, false)?;
             native("cuStreamSynchronize", &[stream])?;
+            self.gate.as_mut().ok_or(FAILED)?.verify_after_sync()?;
             self.compare(reference)?;
             self.gate.as_mut().ok_or(FAILED)?.compared();
         }
@@ -181,6 +194,7 @@ impl Resource {
             return Err(error);
         }
         if self.oracle { self.pair.check(self.epoch, token)?; }
+        self.previous_stream = self.stream;
         self.stream = None;
         Ok(token)
     }

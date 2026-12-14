@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Bounded Vulkan-to-HIP hand-off for shared graphics resources.
 use super::*;
-use super::graphics_memory::{Hip, ImportLog, HIP_EVENT_SYSTEM_RELEASE, wait_for_producer};
+use super::graphics_memory::{Hip, ImportLog};
 use std::os::fd::AsRawFd;
-use std::time::Duration;
 
 const FLAG_SIZE: usize = 65536;
 const FLAG_OFFSET: u64 = 4096;
@@ -142,7 +141,7 @@ enum Epoch {
     #[default]
     Idle,
     Armed(u32, bool),
-    Queued(u32),
+    Launched(u32),
     Verified(u32),
     Compared(u32),
 }
@@ -196,31 +195,20 @@ impl PollRecord {
     }
 }
 
-struct InputEvent {
-    handle: usize,
-    record: unsafe extern "C" fn(usize, usize) -> i32,
-    query: unsafe extern "C" fn(usize) -> i32,
-    destroy: unsafe extern "C" fn(usize) -> i32,
-}
-
-impl InputEvent {
-    unsafe fn create(log: &ImportLog) -> Result<Self, i32> {
-        let create: unsafe extern "C" fn(*mut usize, u32) -> i32 =
-            hip_symbol!(log, "hipEventCreateWithFlags");
-        let mut event = Self {
-            handle: 0,
-            record: hip_symbol!(log, "hipEventRecord"),
-            query: hip_symbol!(log, "hipEventQuery"),
-            destroy: hip_symbol!(log, "hipEventDestroy"),
-        };
-        check(create(&mut event.handle, HIP_EVENT_SYSTEM_RELEASE))?;
-        if event.handle == 0 { return Err(HOST_FAILURE); }
-        Ok(event)
-    }
-}
-
 fn verify_input_epoch(epoch: u32, [observed, _, _, _, matched]: [u64; STATS_WORDS]) -> Answer {
     if observed == u64::from(epoch) && matched == 1 { Ok(()) } else { Err(HOST_FAILURE) }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InputDispatch { Poll, Copy }
+
+fn kernel_arguments<const N: usize>(values: &[u64; N]) -> [*mut c_void; N] {
+    values.each_ref().map(|arg| std::ptr::from_ref(arg).cast_mut().cast())
+}
+
+fn queue_input(mut launch: impl FnMut(InputDispatch) -> Answer) -> Answer {
+    launch(InputDispatch::Poll)?;
+    launch(InputDispatch::Copy)
 }
 
 pub(super) struct Gate {
@@ -230,7 +218,8 @@ pub(super) struct Gate {
     hip: Hip,
     completion: u64,
     module: usize,
-    kernel: usize,
+    poll_kernel: usize,
+    copy_kernel: usize,
     publish_kernel: usize,
     destination: u64,
     bytes: usize,
@@ -239,23 +228,28 @@ pub(super) struct Gate {
     last_epoch: u32,
     epoch: Epoch,
     polls: Option<PollStats>,
-    input_event: Option<InputEvent>,
 }
 
 impl Gate {
     pub(super) unsafe fn import(
-        fd: &impl AsRawFd, destination: u64, hip: Hip, bytes: usize, snapshot: bool,
+        fd: &impl AsRawFd, destination: u64, hip: Hip, bytes: usize, writable_input: bool, seed_from_destination: bool,
         publication: bool, log: &ImportLog,
     ) -> Result<Self, i32> {
         let mut this = Self {
             api: log.result("flag.resolve", Api::resolve(log))?, handle: 0, flag: 0, hip, completion: 0,
-            module: 0, kernel: 0, publish_kernel: 0, destination, bytes, snapshot: 0,
-            max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle, polls: None, input_event: None,
+            module: 0, poll_kernel: 0, copy_kernel: 0, publish_kernel: 0, destination, bytes, snapshot: 0,
+            max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle, polls: None,
         };
         let result = log.result("flag.init", this.init(fd, publication, log)).and_then(|()| {
-            if snapshot {
-                log.result("flag.oracle_snapshot", native("cuMemAlloc_v2",
+            if writable_input {
+                log.result("flag.input_snapshot", native("cuMemAlloc_v2",
                     &[mutable(&mut this.snapshot), bytes as u64]))?;
+                if seed_from_destination {
+                    native("cuMemcpyDtoD_v2", &[this.snapshot, destination, bytes as u64])?;
+                } else {
+                    // The first PE64 Map has no earlier upload to retain.
+                    native("cuMemsetD8_v2", &[this.snapshot, 0, bytes as u64])?;
+                }
             }
             Ok(())
         });
@@ -284,7 +278,9 @@ impl Gate {
         };
         let status = (self.api.load)(&mut self.module, image.as_ptr());
         checked(log, "compiler.hipModuleLoadData", status, format_args!("bytes={}", image.len()))?;
-        let status = (self.api.function)(&mut self.kernel, self.module, c"copy_shared_input".as_ptr());
+        let status = (self.api.function)(&mut self.poll_kernel, self.module, c"poll_shared_input".as_ptr());
+        checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=poll_shared_input"))?;
+        let status = (self.api.function)(&mut self.copy_kernel, self.module, c"copy_shared_input".as_ptr());
         checked(log, "compiler.hipModuleGetFunction", status, format_args!("name=copy_shared_input"))?;
         if publication {
             let status = (self.api.function)(&mut self.publish_kernel, self.module, c"publish_shared_output".as_ptr());
@@ -315,7 +311,6 @@ impl Gate {
         log.result("flag.cuMemAlloc_v2", native("cuMemAlloc_v2", &[mutable(&mut self.completion), 4]))?;
         log.result("flag.cuMemsetD8_v2", native("cuMemsetD8_v2", &[self.completion, 0, 4]))?;
         self.polls = Some(PollStats::allocate(log)?);
-        self.input_event = Some(InputEvent::create(log)?);
         Ok(())
     }
 
@@ -341,43 +336,36 @@ impl Gate {
 
     pub(super) unsafe fn enqueue_on(&mut self, source: u64, stream: usize) -> Answer {
         let Epoch::Armed(epoch, true) = self.epoch else { return Err(INVALID); };
-        let args = [
-            self.flag + FLAG_OFFSET, u64::from(epoch), self.max_ticks, source, self.destination,
-            self.completion, (self.bytes / 4) as u64, self.snapshot,
-            self.polls.as_ref().map_or(0, |polls| polls.device + PollStats::offset(epoch) as u64),
-        ];
-        let mut pointers: [*mut c_void; 9] = args.each_ref()
-            .map(|arg| std::ptr::from_ref(arg).cast_mut().cast());
-        self.epoch = Epoch::Queued(epoch);
-        check((self.api.launch)(self.kernel, 1, 1, 1, 256, 1, 1, 0, stream,
-            pointers.as_mut_ptr(), std::ptr::null_mut()))
-    }
-
-    pub(super) unsafe fn confirm_input(&mut self, stream: usize) -> Answer {
-        let Epoch::Queued(epoch) = self.epoch else { return Err(INVALID); };
-        let event = self.input_event.as_ref().ok_or(HOST_FAILURE)?;
-        check((event.record)(event.handle, stream))?;
-        if let Err(status) = wait_for_producer(|| (event.query)(event.handle), || (),
-            Duration::from_millis(250), Duration::from_millis(250))
-        {
-            ImportLog::open().record("native.input_event_failed", status, format_args!("epoch={epoch}"));
-            return Err(status);
-        }
-        // A successful HIP event orders both the device marker record and the
-        // gated copy. Do not submit the game's consumer on a stale or missed epoch.
-        let record = self.poll_record(epoch, false).ok_or(HOST_FAILURE)?.read();
-        if let Err(status) = verify_input_epoch(epoch, record) {
-            let [read_epoch, polls, begin, ready, matched] = record;
-            ImportLog::open().record("native.marker_timeout", status, format_args!(
-                "epoch={epoch} read_epoch={read_epoch} polls={polls} begin_ticks={begin} ready_ticks={ready} matched={matched}"));
-            return Err(status);
-        }
-        self.epoch = Epoch::Verified(epoch);
+        let flag = self.flag + FLAG_OFFSET;
+        let words = (self.bytes / 4) as u32;
+        let polls = self.polls.as_ref().ok_or(HOST_FAILURE)?;
+        let stats = polls.device + PollStats::offset(epoch) as u64;
+        let plan = [flag, u64::from(epoch), self.max_ticks, self.completion, stats];
+        let copy = [flag, self.completion, u64::from(epoch), source, self.destination,
+            u64::from(words), self.snapshot];
+        let mut poll_args = kernel_arguments(&plan);
+        let mut copy_args = kernel_arguments(&copy);
+        queue_input(
+            |leg| {
+                let (function, blocks, threads, arguments) = match leg {
+                    InputDispatch::Poll => (self.poll_kernel, 1, 1, poll_args.as_mut_slice()),
+                    InputDispatch::Copy => (self.copy_kernel, words.div_ceil(256), 256, copy_args.as_mut_slice()),
+                };
+                check((self.api.launch)(function, blocks, 1, 1, threads, 1, 1, 0, stream,
+                    arguments.as_mut_ptr(), std::ptr::null_mut()))
+            },
+        )?;
+        self.epoch = Epoch::Launched(epoch);
         Ok(())
     }
 
-    pub(super) fn verify_after_sync(&self) -> Answer {
-        if matches!(self.epoch, Epoch::Queued(_)) { Err(HOST_FAILURE) } else { Ok(()) }
+    pub(super) unsafe fn verify_after_sync(&mut self) -> Answer {
+        let Epoch::Launched(epoch) = self.epoch else { return Ok(()); };
+        if !graphics_oracle() { return Ok(()); }
+        let poll = self.poll_record(epoch, false).ok_or(HOST_FAILURE)?;
+        verify_input_epoch(epoch, poll.read())?;
+        self.epoch = Epoch::Verified(epoch);
+        Ok(())
     }
 
     pub(super) fn comparison_address(&self) -> Result<u64, i32> {
@@ -394,7 +382,9 @@ impl Gate {
     }
 
     pub(super) unsafe fn publish_on(&mut self, epoch: u32, source: u64, output: u64, oracle: bool, stream: usize) -> Answer {
-        let ready = if oracle { self.epoch == Epoch::Compared(epoch) } else { self.epoch == Epoch::Verified(epoch) };
+        let ready = if oracle { self.epoch == Epoch::Compared(epoch) } else {
+            self.epoch == Epoch::Launched(epoch)
+        };
         if self.publish_kernel == 0 || !ready { return Err(INVALID); }
         let words = (self.bytes / 4) as u32;
         let args = [self.completion, u64::from(epoch), source, output, u64::from(words)];
@@ -406,7 +396,7 @@ impl Gate {
     }
 
     pub(super) fn finish_read_only(&mut self, epoch: u32) -> Answer {
-        if !matches!(self.epoch, Epoch::Verified(value) | Epoch::Compared(value)
+        if !matches!(self.epoch, Epoch::Launched(value) | Epoch::Verified(value) | Epoch::Compared(value)
             if value == epoch) { return Err(INVALID); }
         self.epoch = Epoch::Idle;
         Ok(())
@@ -425,10 +415,6 @@ impl Gate {
 
     pub(super) unsafe fn close(&mut self) -> Answer {
         if self.active() { return Err(HOST_FAILURE); }
-        if let Some(event) = &self.input_event {
-            check((event.destroy)(event.handle))?;
-            self.input_event = None;
-        }
         if self.module != 0 {
             check((self.api.unload)(self.module))?;
             self.module = 0;
@@ -462,7 +448,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_matching_input_authorizes_consumer() {
+    fn matched_input_path_only_enqueues_gpu_work() {
+        let mut calls = Vec::new();
+        let result = queue_input(|dispatch| { calls.push(dispatch); Ok(()) });
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, [InputDispatch::Poll, InputDispatch::Copy]);
+    }
+
+    #[test]
+    fn oracle_requires_an_exact_matched_input_epoch() {
         assert_eq!(verify_input_epoch(4, [4, 128, 0, 20, 1]), Ok(()));
         assert_eq!(verify_input_epoch(4, [4, 200000, 0, 5000000, 0]), Err(HOST_FAILURE));
         assert_eq!(verify_input_epoch(4, [3, 20, 0, 2, 1]), Err(HOST_FAILURE));

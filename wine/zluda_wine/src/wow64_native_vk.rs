@@ -241,19 +241,27 @@ impl Worker {
                         if let Some(polls) = job.polls {
                             let [epoch, count, begin, ready, matched] = unsafe { polls.read() };
                             let same_epoch = epoch == u64::from(polls.epoch);
-                            if polls.count_only {
-                                let ready = same_epoch && matched == 1;
-                                if log.enabled() { super::graphics_relay::record_poll(ready); }
-                                if !ready {
-                                    log.record("native.marker_timeout", FAILED, format_args!(
-                                        "epoch={} token={} read_epoch={epoch} matched={matched}", job.epoch, job.token));
-                                }
-                            } else {
+                            let marker_matched = same_epoch && matched == 1;
+                            super::graphics_relay::record_poll(marker_matched);
+                            if !marker_matched {
+                                log.record("native.marker_timeout", FAILED, format_args!(
+                                    "epoch={} token={} read_epoch={epoch} matched={matched} polls={count} begin_ticks={begin} ready_ticks={ready}",
+                                    job.epoch, job.token));
+                            }
+                            if !polls.count_only {
                                 log.record("native.poll", i32::from(!same_epoch), format_args!(
                                     "epoch={epoch} token={} polls={count} begin_ticks={begin} ready_ticks={ready} matched={matched}",
                                     job.token));
+                            } else if log.enabled() && (job.epoch == 1 || job.epoch % 256 == 0) {
+                                let (ready, missed) = super::graphics_relay::poll_totals();
+                                log.record("native.poll_totals", 0, format_args!(
+                                    "epoch={} token={} marker_ready={ready} marker_timeout={missed}",
+                                    job.epoch, job.token));
                             }
-                            if !same_epoch || matched != 1 { return Err(FAILED); }
+                            // A marker miss keeps the previous complete input and
+                            // suppresses publication in the GPU kernel. The HIP
+                            // event still authorizes returning the retained output.
+                            if !same_epoch || matched > 1 { return Err(FAILED); }
                         }
                         shared.completed.store(job.epoch, Ordering::Release);
                         let signal = vk::SemaphoreSignalInfo::default().semaphore(returned)
