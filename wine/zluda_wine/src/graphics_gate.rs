@@ -9,7 +9,7 @@ const HOST_FAILURE: i32 = 999;
 const HIP_DEVICE_ATTRIBUTE_WALL_CLOCK_RATE: i32 = 10017; // HIP 7.2.4
 const INPUT_POLL_MS: u64 = 250;
 const SOURCE: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(concat!(
-    include_str!("wow64_graphics_gate.hip"), "\0").as_bytes()) };
+    include_str!("graphics_gate.hip"), "\0").as_bytes()) };
 
 // Pinned HIP 7.2.4 hipPointerAttribute_t on x86_64.
 #[repr(C)]

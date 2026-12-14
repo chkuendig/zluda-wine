@@ -8,10 +8,10 @@ use std::{ffi::{c_char, c_void, CStr, CString}, sync::{Mutex, OnceLock}};
 #[path = "wow64_modules.rs"] mod modules;
 #[path = "wow64_legacy.rs"] mod legacy;
 #[path = "wow64_ops.rs"] mod ops;
-#[path = "wow64_graphics_memory.rs"] mod graphics_memory;
-#[path = "wow64_graphics_gate.rs"]
+#[path = "graphics_memory.rs"] mod graphics_memory;
+#[path = "graphics_gate.rs"]
 mod graphics_gate;
-#[path = "wow64_native_vk.rs"] mod native_vk;
+#[path = "native_vk.rs"] mod native_vk;
 #[path = "unix_graphics_relay.rs"] pub(crate) mod graphics_relay;
 #[cfg(test)] #[path = "../tests/pci_parity.rs"] mod pci_tests;
 const POOL_BYTES: u32 = 512 * 1024 * 1024;
