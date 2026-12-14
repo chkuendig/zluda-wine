@@ -509,3 +509,72 @@ impl State {
         }
     }
 }
+
+#[cfg(test)]
+mod stream_order_tests {
+    use super::*;
+    use super::super::graphics_gate::unused_graphics_fn;
+    use crate::cuda::CUresult;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn synchronize() -> CUresult {
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    unsafe fn resolve(name: *const c_char) -> *mut c_void {
+        assert_eq!(CStr::from_ptr(name), c"cuCtxSynchronize");
+        synchronize as *const () as *mut c_void
+    }
+
+    #[test]
+    fn legacy_launch_orders_stream_changes_and_skips_wait_on_legacy_path() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "wow64_unix::graphics_memory::stream_order_tests::stream_order_child", "--ignored"])
+            .status().unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    #[ignore = "requires a fresh bridge loader and fixture environment"]
+    fn stream_order_child() {
+        let path = std::env::temp_dir().join(format!("zluda-stream-backend-{}.so", std::process::id()));
+        let mut elf = [0; 20];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[16..20].copy_from_slice(&[3, 0, 62, 0]);
+        std::fs::write(&path, elf).unwrap();
+        std::env::set_var("PROTON_ENABLE_ZLUDA", "1");
+        std::env::set_var("ZLUDA_WINE_BACKEND_PATH", &path);
+        crate::unix_wrappers::with_fixture_loader(resolve, || unsafe {
+            let hip = Hip {
+                import: unused_graphics_fn!(*mut usize, *const HipHandleDesc),
+                map: unused_graphics_fn!(*mut u64, usize, *const HipBufferDesc),
+                read: unused_graphics_fn!(*mut u8, u64, usize, i32),
+                free: unused_graphics_fn!(u64),
+                destroy: unused_graphics_fn!(usize),
+                get_device: unused_graphics_fn!(*mut i32),
+                bus_id: unused_graphics_fn!(*mut c_char, i32, i32),
+            };
+            let mut state = State::default();
+            state.active = Some(0);
+            state.context_mut().graphics_memory.push(Alias {
+                hip, imported: 0, mapped: 0, offset: 0, pci: 0, bytes: 0, pitch: 0, row_bytes: 0,
+                readback: Vec::new(), gate: Some(Gate::armed_fixture(hip)), output: None,
+                native_vk: None, suspended: false,
+            });
+            assert_eq!(state.order_graphics_launch(0), Ok(()));
+            assert_eq!(WAITS.load(Ordering::Relaxed), 0);
+            assert_eq!(state.order_graphics_launch(44), Ok(()));
+            assert_eq!(WAITS.load(Ordering::Relaxed), 1);
+            assert_eq!(state.order_graphics_launch(0), Ok(()));
+            assert_eq!(WAITS.load(Ordering::Relaxed), 2);
+            assert_eq!(state.order_graphics_launch(0), Ok(()));
+            state.context_mut().graphics_memory[0].suspended = true;
+            assert_eq!(state.order_graphics_launch(44), Ok(()));
+            assert_eq!(WAITS.load(Ordering::Relaxed), 2);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+}
