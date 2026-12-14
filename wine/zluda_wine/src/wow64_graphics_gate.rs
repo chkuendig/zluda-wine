@@ -147,6 +147,15 @@ enum Epoch {
     Compared(u32),
 }
 
+impl Epoch {
+    fn finish_read_only(&mut self, epoch: u32) -> Answer {
+        if !matches!(*self, Self::Launched(value) | Self::Verified(value) | Self::Compared(value)
+            if value == epoch) { return Err(INVALID); }
+        *self = Self::Idle;
+        Ok(())
+    }
+}
+
 pub(super) const RING: usize = 8;
 const STATS_WORDS: usize = 5;
 const REVOKED_OFFSET: usize = RING * STATS_WORDS * std::mem::size_of::<u64>();
@@ -417,10 +426,7 @@ impl Gate {
     }
 
     pub(super) fn finish_read_only(&mut self, epoch: u32) -> Answer {
-        if !matches!(self.epoch, Epoch::Launched(value) | Epoch::Verified(value) | Epoch::Compared(value)
-            if value == epoch) { return Err(INVALID); }
-        self.epoch = Epoch::Idle;
-        Ok(())
+        self.epoch.finish_read_only(epoch)
     }
 
     pub(super) fn poll_record(&self, epoch: u32, count_only: bool) -> Option<PollRecord> {
@@ -474,6 +480,18 @@ mod tests {
         let result = queue_input(|dispatch| { calls.push(dispatch); Ok(()) });
         assert_eq!(result, Ok(()));
         assert_eq!(calls, [InputDispatch::Poll, InputDispatch::Copy]);
+    }
+
+    #[test]
+    fn read_only_map_can_finish_without_an_application_kernel() {
+        // Map enqueues the input gate and leaves this state. A pause-menu
+        // Unmap may follow immediately, or after an optional oracle check.
+        for mut state in [Epoch::Launched(8), Epoch::Verified(8), Epoch::Compared(8)] {
+            assert_eq!(state.finish_read_only(7), Err(INVALID));
+            assert_eq!(state.finish_read_only(8), Ok(()));
+            assert!(state == Epoch::Idle);
+            assert_eq!(state.finish_read_only(8), Err(INVALID));
+        }
     }
 
     #[test]

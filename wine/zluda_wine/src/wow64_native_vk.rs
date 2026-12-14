@@ -4,9 +4,10 @@ use super::{graphics_memory::{abandon_return, wait_native_return, ImportLog}, gr
 use ash::{vk::{self, Handle}, Device, Instance};
 use std::{
     cell::RefCell,
+    io::Write,
     os::fd::{FromRawFd, OwnedFd},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{atomic::{AtomicBool, AtomicU32, Ordering}, mpsc, Arc},
+    sync::{atomic::{AtomicBool, AtomicU32, Ordering}, mpsc, Arc, OnceLock},
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -291,6 +292,22 @@ fn finish_return(
     signal()
 }
 
+// A blocked diagnostic sink must never delay the next timeline signal.
+fn log_default_failure(stage: &'static str, epoch: u32, token: u32, status: i32) {
+    type Notice = (&'static str, u32, u32, i32);
+    static NOTICES: OnceLock<Option<mpsc::SyncSender<Notice>>> = OnceLock::new();
+    let log = NOTICES.get_or_init(|| {
+        let (send, receive) = mpsc::sync_channel::<Notice>(16);
+        thread::Builder::new().name("zluda-vk-diagnostics".into()).spawn(move || {
+            for (stage, epoch, token, status) in receive {
+                let _ = writeln!(std::io::stderr().lock(),
+                    "zluda-wine graphics: {stage} epoch={epoch} token={token} status={status}");
+            }
+        }).ok().map(|_| send)
+    });
+    if let Some(log) = log { let _ = log.try_send((stage, epoch, token, status)); }
+}
+
 struct Worker {
     send: Option<mpsc::SyncSender<ReturnJob>>,
     thread: Option<JoinHandle<()>>,
@@ -340,6 +357,9 @@ impl Worker {
                 // No diagnostic file I/O can delay a graphics signal.
                 if let Some((count_only, same_epoch, marker_matched, epoch, count, begin, ready, matched)) = poll_receipt {
                     if !marker_matched {
+                        if !log.enabled() {
+                            log_default_failure("native.marker_timeout", job.epoch, job.token, FAILED);
+                        }
                         log.record("native.marker_timeout", FAILED, format_args!(
                             "epoch={} token={} read_epoch={epoch} matched={matched} polls={count} begin_ticks={begin} ready_ticks={ready}",
                             job.epoch, job.token));
@@ -356,12 +376,18 @@ impl Worker {
                     }
                 }
                 if let Some(status) = abandoned {
+                    if !log.enabled() {
+                        log_default_failure("native.return_abandoned", job.epoch, job.token, status);
+                    }
                     log.record("native.return_abandoned", status,
                         format_args!("epoch={} token={}", job.epoch, job.token));
                 }
                 if let Err(status) = result {
                     if let Some(polls) = job.polls { unsafe { polls.revoke(); } }
                     shared.failed.store(true, Ordering::Release);
+                    if !log.enabled() {
+                        log_default_failure("native.return_signal_failed", job.epoch, job.token, status);
+                    }
                     log.record("native.return_signal_failed", status,
                         format_args!("epoch={} token={}", job.epoch, job.token));
                 }
