@@ -96,6 +96,10 @@ pub(super) unsafe fn stream_is_capturing(stream: usize) -> Result<bool, i32> {
         std::mem::transmute(crate::unix_wrappers::symbol(b"hipStreamIsCapturing\0").map_err(|_| UNSUPPORTED)?);
     let mut state = 0;
     let status = query(stream, &mut state);
+    // The legacy stream has an implicit capture dependency when a
+    // blocking stream is captured elsewhere in the same context.
+    const HIP_ERROR_STREAM_CAPTURE_IMPLICIT: i32 = 906;
+    if status == HIP_ERROR_STREAM_CAPTURE_IMPLICIT { return Ok(true); }
     if status != 0 { return Err(status); }
     Ok(state != 0)
 }
@@ -402,7 +406,7 @@ impl State {
         let log = ImportLog::open();
         let (pair, [input, output, flag], pci) = log.result("native.prepare",
             native_vk::Pair::new(&request.client.map(u64::from), request.images, extent, row_texels))?;
-        let row_bytes = input.width * (request.pitch / row_texels);
+        let row_bytes = request.images[0].width * (request.pitch / row_texels);
         let mut alias = Alias::import(input, offset, pci, bytes, extent * super::graphics_gate::RING as u64,
             request.pitch, row_bytes, &log)?;
         let result = (|| {

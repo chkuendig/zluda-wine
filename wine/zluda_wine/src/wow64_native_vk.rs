@@ -472,7 +472,7 @@ impl Pair {
         self.begin(command)?;
         self.image_copy(command, self.images[0], self.input.buffer, 0, true);
         device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[],
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[],
             &[self.ownership(&self.input, 0, self.input_stride, true)], &[]);
         vk_result(device.end_command_buffer(command))?;
         let commands = [command];
@@ -601,7 +601,7 @@ impl Pair {
             self.ownership(&self.input, 0, self.input_stride, false)];
         let count = if epoch == 1 && self.seed_submitted { 4 } else { 3 };
         device.cmd_pipeline_barrier(command, vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &barriers[..count], &[]);
+            vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &barriers[..count], &[]);
         if publish && !self.lost() {
             self.image_copy(command, self.images[1], self.output.buffer, 0, false);
         }
