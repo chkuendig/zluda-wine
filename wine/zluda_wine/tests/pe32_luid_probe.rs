@@ -149,6 +149,9 @@ fn main(){unsafe{
     assert_eq!(raw(wow64_pe::cuFuncSetCacheConfig as *const (),&[0,2]),400);
     assert_eq!(raw(wow64_pe::cuFuncSetSharedMemConfig as *const (),&[0x40000010,3]),1);
     assert_eq!(CONTEXT_CALLS.load(Ordering::Relaxed),4,"only the four context hints query the current context");
+    // The fixture rejects an unexpected host-unregister transport call.
+    assert_eq!(raw(wow64_pe::cuMemFreeHost as *const (), &[0]), 0);
+    assert_eq!(raw(wow64_pe::cuMemFreeHost as *const (), &[0x1234]), 1);
     d3d10_fixture::run(context);
     std::env::set_var("ZLUDA_WINE_INTEROP","0");
     assert_eq!(raw(wow64_pe::cuD3D10RegisterResource as *const (),&[1,0]),801);
@@ -170,6 +173,8 @@ fn main(){unsafe{
     assert_eq!(count("cuCtxSetCacheConfig",0),1);assert_eq!(count("cuCtxSetCacheConfig",1),1);
     assert_eq!(count("cuFuncSetCacheConfig",400),1);assert_eq!(count("cuFuncSetSharedMemConfig",1),1);
     assert_eq!(count("cuModuleLoadDataEx",0),1);
-    assert!(rows.len()>=5+7+8+1+17,"one line per traced export call plus the D3D10 resource fixture");
+    assert_eq!(count("cuMemFreeHost", 0), 1);
+    assert_eq!(count("cuMemFreeHost", 1), 1);
+    assert!(rows.len()>=5+7+8+1+17+2,"one line per traced export call plus the D3D10 resource fixture");
     println!("PE32 SCOPE PASS: LUID=801; PCI and JIT forwarding; legacy D3D10 context, staging lifecycle/flags and fatbin/config/param/launch exact stdcall cleanup; v3/v4/v5/v6/v7 refusal, hints and call trace passed");
 }}
