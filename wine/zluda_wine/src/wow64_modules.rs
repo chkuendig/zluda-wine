@@ -200,9 +200,6 @@ impl State {
             dimensions[0] as u64, dimensions[1] as u64, dimensions[2] as u64,
             dimensions[3] as u64, dimensions[4] as u64, dimensions[5] as u64,
             dimensions[6] as u64, stream as u64, params.as_mut_ptr() as usize as u64, 0])?;
-        if let Some(index) = gated {
-            self.context_mut().bokeh[index].gate.as_mut().ok_or(INVALID)?.submitted();
-        }
         Ok(())
     }
     pub(super) unsafe fn dispatch_module(&mut self, op: u32, a: &[u32; 16]) -> Answer {

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Bounded Vulkan-to-HIP hand-off for the private Bokeh witness.
 use super::*;
-use super::bokeh::{Hip, ImportLog};
+use super::bokeh::{Hip, ImportLog, HIP_EVENT_SYSTEM_RELEASE, wait_for_producer};
 use std::os::fd::AsRawFd;
+use std::time::Duration;
 
 const FLAG_SIZE: usize = 65536;
 const FLAG_OFFSET: u64 = 4096;
@@ -142,7 +143,6 @@ enum Epoch {
     Idle,
     Armed(u32, bool),
     Queued(u32),
-    Launched(u32),
     Verified(u32),
     Compared(u32),
 }
@@ -196,6 +196,33 @@ impl PollRecord {
     }
 }
 
+struct InputEvent {
+    handle: usize,
+    record: unsafe extern "C" fn(usize, usize) -> i32,
+    query: unsafe extern "C" fn(usize) -> i32,
+    destroy: unsafe extern "C" fn(usize) -> i32,
+}
+
+impl InputEvent {
+    unsafe fn create(log: &ImportLog) -> Result<Self, i32> {
+        let create: unsafe extern "C" fn(*mut usize, u32) -> i32 =
+            hip_symbol!(log, "hipEventCreateWithFlags");
+        let mut event = Self {
+            handle: 0,
+            record: hip_symbol!(log, "hipEventRecord"),
+            query: hip_symbol!(log, "hipEventQuery"),
+            destroy: hip_symbol!(log, "hipEventDestroy"),
+        };
+        check(create(&mut event.handle, HIP_EVENT_SYSTEM_RELEASE))?;
+        if event.handle == 0 { return Err(HOST_FAILURE); }
+        Ok(event)
+    }
+}
+
+fn verify_input_epoch(epoch: u32, [observed, _, _, _, matched]: [u64; STATS_WORDS]) -> Answer {
+    if observed == u64::from(epoch) && matched == 1 { Ok(()) } else { Err(HOST_FAILURE) }
+}
+
 pub(super) struct Gate {
     api: Api,
     handle: usize,
@@ -212,6 +239,7 @@ pub(super) struct Gate {
     last_epoch: u32,
     epoch: Epoch,
     polls: Option<PollStats>,
+    input_event: Option<InputEvent>,
 }
 
 impl Gate {
@@ -222,7 +250,7 @@ impl Gate {
         let mut this = Self {
             api: log.result("flag.resolve", Api::resolve(log))?, handle: 0, flag: 0, hip, completion: 0,
             module: 0, kernel: 0, publish_kernel: 0, destination, bytes, snapshot: 0,
-            max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle, polls: None,
+            max_ticks: 0, last_epoch: 0, epoch: Epoch::Idle, polls: None, input_event: None,
         };
         let result = log.result("flag.init", this.init(fd, publication, log)).and_then(|()| {
             if snapshot {
@@ -286,12 +314,8 @@ impl Gate {
         }
         log.result("flag.cuMemAlloc_v2", native("cuMemAlloc_v2", &[mutable(&mut self.completion), 4]))?;
         log.result("flag.cuMemsetD8_v2", native("cuMemsetD8_v2", &[self.completion, 0, 4]))?;
-        if crate::graphics_relay_protocol::enabled() ||
-            (native_vk_enabled() && std::env::var_os("ZLUDA_WINE_D3D10_DEVICE_POLLS")
-                .is_some_and(|value| value == "1"))
-        {
-            self.polls = Some(PollStats::allocate(log)?);
-        }
+        self.polls = Some(PollStats::allocate(log)?);
+        self.input_event = Some(InputEvent::create(log)?);
         Ok(())
     }
 
@@ -329,21 +353,31 @@ impl Gate {
             pointers.as_mut_ptr(), std::ptr::null_mut()))
     }
 
-    pub(super) fn submitted(&mut self) {
-        if let Epoch::Queued(epoch) = self.epoch { self.epoch = Epoch::Launched(epoch); }
-    }
-
-    pub(super) unsafe fn verify_after_sync(&mut self) -> Answer {
-        let Epoch::Launched(epoch) = self.epoch else {
-            return if matches!(self.epoch, Epoch::Idle | Epoch::Armed(..) | Epoch::Verified(_) | Epoch::Compared(_)) {
-                Ok(())
-            } else { Err(HOST_FAILURE) };
-        };
-        let mut completed = 0u32;
-        native("cuMemcpyDtoH_v2", &[mutable(&mut completed), self.completion, 4])?;
-        if completed != epoch { return Err(HOST_FAILURE); }
+    pub(super) unsafe fn confirm_input(&mut self, stream: usize) -> Answer {
+        let Epoch::Queued(epoch) = self.epoch else { return Err(INVALID); };
+        let event = self.input_event.as_ref().ok_or(HOST_FAILURE)?;
+        check((event.record)(event.handle, stream))?;
+        if let Err(status) = wait_for_producer(|| (event.query)(event.handle), || (),
+            Duration::from_millis(250), Duration::from_millis(250))
+        {
+            ImportLog::open().record("native.input_event_failed", status, format_args!("epoch={epoch}"));
+            return Err(status);
+        }
+        // A successful HIP event orders both the device marker record and the
+        // gated copy. Do not submit the game's consumer on a stale or missed epoch.
+        let record = self.poll_record(epoch).ok_or(HOST_FAILURE)?.read();
+        if let Err(status) = verify_input_epoch(epoch, record) {
+            let [read_epoch, polls, begin, ready, matched] = record;
+            ImportLog::open().record("native.marker_timeout", status, format_args!(
+                "epoch={epoch} read_epoch={read_epoch} polls={polls} begin_ticks={begin} ready_ticks={ready} matched={matched}"));
+            return Err(status);
+        }
         self.epoch = Epoch::Verified(epoch);
         Ok(())
+    }
+
+    pub(super) fn verify_after_sync(&self) -> Answer {
+        if matches!(self.epoch, Epoch::Queued(_)) { Err(HOST_FAILURE) } else { Ok(()) }
     }
 
     pub(super) fn comparison_address(&self) -> Result<u64, i32> {
@@ -370,9 +404,7 @@ impl Gate {
     }
 
     pub(super) unsafe fn publish_on(&mut self, epoch: u32, source: u64, output: u64, oracle: bool, stream: usize) -> Answer {
-        let ready = if oracle { self.epoch == Epoch::Compared(epoch) } else {
-            matches!(self.epoch, Epoch::Launched(value) | Epoch::Verified(value) if value == epoch)
-        };
+        let ready = if oracle { self.epoch == Epoch::Compared(epoch) } else { self.epoch == Epoch::Verified(epoch) };
         if self.publish_kernel == 0 || !ready { return Err(INVALID); }
         let words = (self.bytes / 4) as u32;
         let args = [self.completion, u64::from(epoch), source, output, u64::from(words)];
@@ -384,7 +416,7 @@ impl Gate {
     }
 
     pub(super) fn finish_read_only(&mut self, epoch: u32) -> Answer {
-        if !matches!(self.epoch, Epoch::Launched(value) | Epoch::Verified(value) | Epoch::Compared(value)
+        if !matches!(self.epoch, Epoch::Verified(value) | Epoch::Compared(value)
             if value == epoch) { return Err(INVALID); }
         self.epoch = Epoch::Idle;
         Ok(())
@@ -403,6 +435,10 @@ impl Gate {
 
     pub(super) unsafe fn close(&mut self) -> Answer {
         if self.active() { return Err(HOST_FAILURE); }
+        if let Some(event) = &self.input_event {
+            check((event.destroy)(event.handle))?;
+            self.input_event = None;
+        }
         if self.module != 0 {
             check((self.api.unload)(self.module))?;
             self.module = 0;
@@ -428,5 +464,17 @@ impl Gate {
             self.handle = 0;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_matching_input_authorizes_consumer() {
+        assert_eq!(verify_input_epoch(4, [4, 128, 0, 20, 1]), Ok(()));
+        assert_eq!(verify_input_epoch(4, [4, 200000, 0, 5000000, 0]), Err(HOST_FAILURE));
+        assert_eq!(verify_input_epoch(4, [3, 20, 0, 2, 1]), Err(HOST_FAILURE));
     }
 }

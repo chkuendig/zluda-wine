@@ -138,13 +138,7 @@ impl Resource {
         gate.arm(self.epoch)?;
         gate.bind()?;
         gate.enqueue_on(self.input.1, stream as usize)?;
-        gate.submitted();
-        if self.epoch == 1 || self.oracle {
-            // Initialize the first array snapshot from a confirmed producer.
-            // Subsequent product maps use the stream only.
-            native("cuStreamSynchronize", &[stream])?;
-            self.gate.as_mut().ok_or(FAILED)?.verify_after_sync()?;
-        }
+        gate.confirm_input(stream as usize)?;
         self.array_copy(stream, true)?;
         if self.oracle {
             self.array_copy(stream, false)?;

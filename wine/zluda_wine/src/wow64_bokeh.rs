@@ -46,7 +46,7 @@ pub(super) struct ReturnEvent {
 }
 
 static RETURN_EVENTS: Mutex<Vec<ReturnEvent>> = Mutex::new(Vec::new());
-const HIP_EVENT_SYSTEM_RELEASE: u32 = 0x8000_0002; // HIP 7.2.4 ReleaseToSystem | DisableTiming
+pub(super) const HIP_EVENT_SYSTEM_RELEASE: u32 = 0x8000_0002; // HIP 7.2.4 ReleaseToSystem | DisableTiming
 const HIP_ERROR_NOT_READY: i32 = 600;
 
 impl ReturnEvent {
@@ -382,7 +382,9 @@ impl Alias {
     }
 
     pub(super) unsafe fn enqueue_gate(&mut self, stream: usize) -> Answer {
-        self.gate.as_mut().ok_or(INVALID)?.enqueue(self.mapped, stream)
+        let gate = self.gate.as_mut().ok_or(INVALID)?;
+        gate.enqueue(self.mapped, stream)?;
+        gate.confirm_input(stream)
     }
 
     pub(super) unsafe fn bind(
@@ -626,7 +628,7 @@ impl State {
                     // Enqueue before returning the mapped pointer to the caller.
                     gate.bind()?;
                     gate.enqueue(alias.mapped, 0)?;
-                    gate.submitted();
+                    gate.confirm_input(0)?;
                 }
                 Ok(())
             }

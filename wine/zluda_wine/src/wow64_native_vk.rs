@@ -13,6 +13,7 @@ const FAILED: i32 = 999;
 const FLAG_BYTES: u64 = 65536;
 const FLAG_OFFSET: u64 = 4096;
 const ORACLE_NS: u64 = 50_000_000;
+const ACQUIRE_NS: u64 = 250_000_000;
 const CLOSE_NS: u64 = 1_000_000_000;
 const OPAQUE_FD: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD;
 const EXTERNAL: u32 = vk::QUEUE_FAMILY_EXTERNAL;
@@ -252,6 +253,7 @@ impl Worker {
                                     "epoch={epoch} token={} polls={count} begin_ticks={begin} ready_ticks={ready} matched={matched}",
                                     job.token));
                             }
+                            if !same_epoch || matched != 1 { return Err(FAILED); }
                         }
                         shared.completed.store(job.epoch, Ordering::Release);
                         let signal = vk::SemaphoreSignalInfo::default().semaphore(returned)
@@ -262,8 +264,7 @@ impl Worker {
                 if let Err(status) = result {
                     shared.failed.store(true, Ordering::Release);
                     log.record("native.return_failed", status,
-                        format_args!("epoch={} token={} queue_wait_retained=1", job.epoch, job.token));
-                    // A later epoch must never satisfy this epoch's queued wait.
+                        format_args!("epoch={} token={}", job.epoch, job.token));
                     break;
                 }
             }
@@ -476,14 +477,26 @@ impl Pair {
         Ok(())
     }
 
-    // This submit stays ahead of every subsequent DXVK consumer. In the
-    // normal path the queue waits on the epoch; the PE thread never does.
+    // Check the return on the host before submitting a dependent copy.
+    // The queue never waits on a value the HIP worker could fail to signal.
     pub(super) unsafe fn acquire(&mut self, epoch: u32, publish: bool) -> Answer {
         self.healthy()?;
         if self.posted != epoch || self.acquired.checked_add(1) != Some(epoch) { return Err(INVALID); }
         let i = Self::slot(epoch);
         let slot = &self.slots[i];
         if slot.epoch != epoch { return Err(INVALID); }
+        let worker = self.worker.as_ref().ok_or(FAILED)?;
+        let semaphores = [self.returned];
+        let values = [u64::from(epoch)];
+        let wait = self.vk.device.wait_semaphores(&vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores).values(&values), ACQUIRE_NS);
+        if let Err(error) = wait {
+            worker.state.failed.store(true, Ordering::Release);
+            self.log.record("native.acquire_wait", error.as_raw(), format_args!("epoch={epoch}"));
+            return Err(error.as_raw());
+        }
+        self.healthy()?;
+        if worker.state.completed.load(Ordering::Acquire) != epoch { return Err(FAILED); }
         let command = slot.commands[2];
         self.begin(command)?;
         let device = &self.vk.device;
@@ -493,13 +506,8 @@ impl Pair {
               self.ownership(&self.flag, false)], &[]);
         if publish { self.image_copy(command, self.images[1], self.output.buffer, false); }
         vk_result(device.end_command_buffer(command))?;
-        let semaphores = [self.returned];
-        let values = [u64::from(epoch)];
-        let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
         let commands = [command];
-        let mut wait = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
-        let submit = vk::SubmitInfo::default().wait_semaphores(&semaphores).wait_dst_stage_mask(&stages)
-            .command_buffers(&commands).push_next(&mut wait);
+        let submit = vk::SubmitInfo::default().command_buffers(&commands);
         vk_result(device.queue_submit(self.vk.queue, &[submit], slot.delivery))?;
         self.slots[i].delivery_submitted = true;
         self.acquired = epoch;
