@@ -223,7 +223,11 @@ pub(crate) unsafe extern "C" fn dispatch(pointer: *mut c_void) -> i32 {
     } else if let Some(result) = crate::unix_callback_api::dispatch(call) {
         result
     } else {
-        crate::unix_thunks::dispatch(call)
+        let observed = crate::unix_stats::enabled();
+        let pending = if observed { crate::unix_stats::before(call) } else { crate::unix_stats::Pending::Nothing };
+        let result = crate::unix_thunks::dispatch(call);
+        if observed { crate::unix_stats::after(call, pending, result.is_ok() && call.result == 0); }
+        result
     };
     if let Err(error) = result { call.result = error.0.get(); }
     0

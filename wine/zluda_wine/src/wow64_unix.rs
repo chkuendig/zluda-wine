@@ -149,6 +149,9 @@ impl State {
         self.active = None;
         Ok(())
     }
+    fn allocated_bytes(&self) -> u64 {
+        self.contexts.iter().flat_map(|context| context.ranges.iter()).map(|range| u64::from(range.bytes)).sum()
+    }
     fn context(&self) -> &Context { &self.contexts[self.active.expect("resolved current context")] }
     fn context_mut(&mut self) -> &mut Context { &mut self.contexts[self.active.expect("resolved current context")] }
     fn translate(&self, offset: u32, bytes: u32) -> Result<u64, i32> {
@@ -340,7 +343,13 @@ unsafe extern "C" fn dispatch32(pointer: *mut c_void) -> i32 {
     }
     if !crate::unix_wrappers::enabled() { call.result = UNSUPPORTED; return 0; }
     call.result = match STATE.get_or_init(|| Mutex::new(State::default())).lock() {
-        Ok(mut state) => state.dispatch(call.opcode, &call.args).err().unwrap_or(0),
+        Ok(mut state) => {
+            let result = state.dispatch(call.opcode, &call.args).err().unwrap_or(0);
+            if crate::unix_stats::enabled() {
+                crate::unix_stats::record_wow64(call.opcode, &call.args, result == 0, || state.allocated_bytes());
+            }
+            result
+        }
         Err(_) => 999,
     };
     0
