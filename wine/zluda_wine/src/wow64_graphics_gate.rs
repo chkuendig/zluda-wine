@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Bounded Vulkan-to-HIP hand-off for the private Bokeh witness.
+//! Bounded Vulkan-to-HIP hand-off for shared graphics resources.
 use super::*;
 use super::graphics_memory::{Hip, ImportLog, HIP_EVENT_SYSTEM_RELEASE, wait_for_producer};
 use std::os::fd::AsRawFd;
@@ -73,7 +73,7 @@ fn checked(log: &ImportLog, stage: &str, code: i32, fields: std::fmt::Arguments<
     check(code)
 }
 
-unsafe fn compiler_log_tail(compiler: &crate::unix_wrappers::BokehCompiler, program: usize)
+unsafe fn compiler_log_tail(compiler: &crate::unix_wrappers::HipRtcCompiler, program: usize)
     -> Result<String, i32>
 {
     let size: unsafe extern "C" fn(usize, *mut usize) -> i32 =

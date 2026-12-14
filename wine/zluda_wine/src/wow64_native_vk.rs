@@ -243,7 +243,7 @@ impl Worker {
                             let same_epoch = epoch == u64::from(polls.epoch);
                             if polls.count_only {
                                 let ready = same_epoch && matched == 1;
-                                super::graphics_relay::record_poll(ready);
+                                if log.enabled() { super::graphics_relay::record_poll(ready); }
                                 if !ready {
                                     log.record("native.marker_timeout", FAILED, format_args!(
                                         "epoch={} token={} read_epoch={epoch} matched={matched}", job.epoch, job.token));

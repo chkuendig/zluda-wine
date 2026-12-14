@@ -18,9 +18,9 @@ struct DlInfo {
     address: *mut c_void,
 }
 
-pub(super) struct BokehCompiler(usize);
+pub(super) struct HipRtcCompiler(usize);
 
-impl BokehCompiler {
+impl HipRtcCompiler {
     pub(super) unsafe fn symbol(&self, name: &[u8]) -> Result<*mut c_void, i32> {
         let name = CStr::from_bytes_with_nul(name).map_err(|_| 801)?;
         let address = dlsym(self.0 as *mut c_void, name.as_ptr());
@@ -30,9 +30,9 @@ impl BokehCompiler {
 
 pub(super) unsafe fn graphics_compiler(
     log: impl Fn(&str, i32, std::fmt::Arguments<'_>),
-) -> Result<&'static BokehCompiler, i32> {
+) -> Result<&'static HipRtcCompiler, i32> {
     use std::os::unix::ffi::OsStrExt;
-    static COMPILER: OnceLock<Result<BokehCompiler, i32>> = OnceLock::new();
+    static COMPILER: OnceLock<Result<HipRtcCompiler, i32>> = OnceLock::new();
     COMPILER.get_or_init(|| {
         let hip = symbol(b"hipGetDevice\0").map_err(|error| {
             log("compiler.hipSymbol", error.0.get() as i32, format_args!("name=hipGetDevice"));
@@ -66,7 +66,7 @@ pub(super) unsafe fn graphics_compiler(
             Err(801)
         } else {
             log("compiler.dlopen", 0, format_args!("path={path:?} result=loaded"));
-            Ok(BokehCompiler(library as usize))
+            Ok(HipRtcCompiler(library as usize))
         }
     }).as_ref().map_err(|code| *code)
 }
