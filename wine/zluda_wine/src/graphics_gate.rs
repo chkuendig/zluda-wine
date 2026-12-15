@@ -247,7 +247,37 @@ pub(super) struct Gate {
     polls: Option<PollStats>,
 }
 
+#[cfg(test)]
+macro_rules! unused_graphics_fn {
+    ($($parameter:ty),*) => {{
+        unsafe extern "C" fn unused($(_: $parameter),*) -> i32 { 801 }
+        unused
+    }};
+}
+
+#[cfg(test)]
+pub(super) use unused_graphics_fn;
+
 impl Gate {
+    #[cfg(test)]
+    pub(super) fn armed_fixture(hip: Hip) -> Self {
+        Self {
+            api: Api {
+                range: unused_graphics_fn!(*mut u64, *mut usize, u64),
+                pointer: unused_graphics_fn!(*mut PointerAttributes, u64),
+                attribute: unused_graphics_fn!(*mut i32, i32, i32),
+                load: unused_graphics_fn!(*mut usize, *const u8),
+                function: unused_graphics_fn!(*mut usize, usize, *const c_char),
+                unload: unused_graphics_fn!(usize),
+                launch: unused_graphics_fn!(usize, u32, u32, u32, u32, u32, u32, u32,
+                    usize, *mut *mut c_void, *mut *mut c_void),
+            },
+            handle: 0, flag: 0, hip, completion: 0, module: 0, poll_kernel: 0,
+            copy_kernel: 0, publish_kernel: 0, destination: 0, bytes: 0, snapshot: 0,
+            max_ticks: 0, last_epoch: 1, epoch: Epoch::Armed(1, false), polls: None,
+        }
+    }
+
     pub(super) unsafe fn import(
         fd: &(OwnedFd, u64), destination: u64, hip: Hip, bytes: usize, writable_input: bool, seed_from_destination: bool,
         publication: bool, log: &ImportLog,

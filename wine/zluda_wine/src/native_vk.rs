@@ -895,6 +895,29 @@ mod tests {
     }
 
     #[test]
+    fn abandoned_return_only_releases_the_queued_input_into_its_own_slot() {
+        let abandoned_epoch = 1;
+        let queued_epoch = 2;
+        let producer_slot = Pair::slot(abandoned_epoch);
+        let queued_slot = Pair::slot(queued_epoch);
+        assert_ne!(producer_slot, queued_slot);
+
+        let mut snapshots = [0; RING];
+        snapshots[producer_slot] = 17;
+        let revoked = AtomicBool::new(false);
+        assert_eq!(finish_return(false, || Err(600),
+            |_| revoked.store(true, Ordering::Release),
+            || {
+                assert!(revoked.load(Ordering::Acquire));
+                snapshots[queued_slot] = 23;
+                Ok(())
+            },
+        ), Ok(()));
+        assert_eq!(snapshots[producer_slot], 17);
+        assert_eq!(snapshots[queued_slot], 23);
+    }
+
+    #[test]
     fn loss_and_panic_still_drain_one_signal_per_job() {
         for already_lost in [false, true] {
             let revoked = AtomicBool::new(false);

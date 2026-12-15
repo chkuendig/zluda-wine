@@ -172,6 +172,10 @@ The [Valve Proton fork](https://github.com/chkuendig/Proton/tree/proton-11.0-zlu
 integrates the backend, bridge and matching Wine automatically. Enable it with
 `PROTON_ENABLE_ZLUDA=1` in the game's environment.
 
+The 64-bit shared D3D11 path supports single-mip, single-layer RGBA32F textures.
+Unregister all graphics resources before destroying their CUDA context. Context
+destruction is refused while 64-bit graphics resources remain registered.
+
 ## Tests and license
 
 The hosted workflow checks Linux, PE64 and PE32 declarations, runs native Rust
