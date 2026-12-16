@@ -99,6 +99,11 @@ unsafe fn registration(t:&mut Resource,resource:usize)->CUresult {
 }
 #[no_mangle]
 pub unsafe extern "system" fn cuGraphicsD3D11RegisterResource(out:*mut CUgraphicsResource,resource:*mut ID3D11Resource,flags:u32)->CUresult {
+    // Diagnostic build only. Reproduce the published no-interop result before creating a resource.
+    #[cfg(windows)]
+    if std::env::var_os("SteamAppId").is_some_and(|app| app == "208650") {
+        return Err(if flags == 0 { CUerror::UNKNOWN } else { CUerror::INVALID_VALUE });
+    }
     if out.is_null() || resource.is_null(){return Err(CUerror::INVALID_VALUE);}if flags!=0{return Err(CUerror::NOT_SUPPORTED);}let _lease=Lease::acquire()?;
     let mut t=Resource::default();if let Err(e)=registration(&mut t,resource as usize){cleanup(&t);return Err(e);}
     let duplicate={let state=REGISTRY.lock();let mut p=state.head;let mut duplicate=false;while p!=0{if value(p as *mut Node).identity==t.identity{duplicate=true;break;}p=(*(p as *const Node)).next;}duplicate};
