@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Native CUDA array adapters for the shared Vulkan flag and return timeline.
 use super::{graphics_memory::{stream_is_capturing, Hip, ImportLog, ReturnEvent}, graphics_gate::Gate, native_vk::Pair, *};
-use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_relay_protocol as relay};
+use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_metrics::{measure, CopyKind, Metrics, Span}, graphics_relay_protocol as relay};
 use std::{
     collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -11,9 +11,19 @@ const FAILED: i32 = 999;
 const DEVICE_MEMORY: CUmemorytype = CUmemorytype(2);
 type Stream = (u64, std::thread::ThreadId);
 
+#[cfg(test)]
 fn order_stream_change(previous: Option<Stream>, next: Stream, synchronize: impl FnOnce() -> Answer) -> Answer {
-    if previous.is_some_and(|(stream, owner)| stream != next.0 || stream == 2 && owner != next.1) {
-        synchronize()?;
+    track_stream_change(previous, next, None, synchronize)
+}
+
+fn track_stream_change(previous: Option<Stream>, next: Stream, metrics: Option<&Metrics>,
+                       synchronize: impl FnOnce() -> Answer) -> Answer {
+    if let Some((stream, owner)) = previous {
+        if stream != next.0 {
+            measure(metrics, Span::StreamChange, synchronize)?;
+        } else if stream == 2 && owner != next.1 {
+            measure(metrics, Span::PtdsOwnerChange, synchronize)?;
+        }
     }
     Ok(())
 }
@@ -36,6 +46,7 @@ struct Resource {
     seed_available: bool,
     oracle: bool,
     log: ImportLog,
+    metrics: Option<&'static Metrics>,
 }
 
 static RESOURCES: Mutex<BTreeMap<u64, Resource>> = Mutex::new(BTreeMap::new());
@@ -131,7 +142,7 @@ impl Resource {
         let mut resource = Self { pair, hip, gate:None, input:(0,0), output:(0,0), context,
             scratch:0, array:request.array, width:image.width, height:image.height, epoch:0, stream:None,
             previous_stream:None, suspended: false, seed_available: false,
-            oracle:graphics_oracle(), log };
+            oracle:graphics_oracle(), log, metrics: crate::unix_stats::graphics_metrics() };
         let result = (|| {
             native("cuMemAlloc_v2", &[mutable(&mut resource.scratch), bytes as u64])?;
             resource.input = hip.import_external(input.as_raw_fd(), input_size, "payload", &resource.log)?;
@@ -165,14 +176,24 @@ impl Resource {
             copy.dstDevice = crate::unixlib::unpack(self.scratch);
             copy.dstPitch = copy.WidthInBytes;
         }
-        native("cuMemcpy2DAsync_v2", &[address(&copy), stream])
+        let (span, kind) = if upload {
+            (Span::ArrayUpload, CopyKind::ArrayUpload)
+        } else {
+            (Span::ArrayDownload, CopyKind::ArrayDownload)
+        };
+        measure(self.metrics, span, || native("cuMemcpy2DAsync_v2", &[address(&copy), stream]))?;
+        if let Some(metrics) = self.metrics { metrics.copy(kind, self.bytes() as u64); }
+        Ok(())
     }
 
     unsafe fn upload(&mut self, stream: u64, reference: u64) -> Answer {
         self.stream = Some((stream, std::thread::current().id()));
         let gate = self.gate.as_mut().ok_or(FAILED)?;
         if self.epoch == 1 && self.seed_available {
-            gate.seed_on(self.input.1, stream)?;
+            measure(self.metrics, Span::SeedCopySubmit, || gate.seed_on(self.input.1, stream))?;
+            if let Some(metrics) = self.metrics {
+                metrics.copy(CopyKind::Seed, u64::from(self.width) * u64::from(self.height) * 16);
+            }
         }
         gate.arm(self.epoch)?;
         gate.bind()?;
@@ -201,7 +222,7 @@ impl Resource {
     unsafe fn return_epoch(&mut self, stream: u64, publish: bool) -> Result<u32, i32> {
         let mapped = self.stream.ok_or(INVALID)?;
         let current = (stream, std::thread::current().id());
-        order_stream_change(Some(mapped), current, || native("cuCtxSynchronize", &[]))?;
+        track_stream_change(Some(mapped), current, self.metrics, || native("cuCtxSynchronize", &[]))?;
         if publish { self.array_copy(stream, false)?; }
         let gate = self.gate.as_mut().ok_or(FAILED)?;
         if publish {
@@ -213,8 +234,11 @@ impl Resource {
             |token| token.checked_add(1)).map_err(|_| OOM)?;
         let mut device = -1i32;
         native("cuCtxGetDevice", &[mutable(&mut device)])?;
+        let measured = self.metrics.map(|metrics| super::native_vk::MeasuredReturn {
+            metrics, recorded: Instant::now(), bytes: u64::from(self.width) * u64::from(self.height) * 16, publish,
+        });
         ReturnEvent::record(token, device, stream as usize)?;
-        self.pair.post(self.epoch, token, gate.poll_record(self.epoch, true))?;
+        self.pair.post_measured(self.epoch, token, gate.poll_record(self.epoch, true), measured)?;
         if self.oracle { self.pair.check(self.epoch, token)?; }
         self.previous_stream = Some(current);
         self.stream = None;
@@ -222,7 +246,7 @@ impl Resource {
     }
 
     unsafe fn close(&mut self) -> Answer {
-        if self.epoch != 0 { native("cuCtxSynchronize", &[])?; }
+        if self.epoch != 0 { measure(self.metrics, Span::Teardown, || native("cuCtxSynchronize", &[]))?; }
         self.pair.drain()?;
         if let Some(gate) = &mut self.gate {
             gate.abandon_after_context_sync();
@@ -268,6 +292,7 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
         let resource = Resource::new(&request)?;
         resource.log.record("array.register", 0, format_args!(
             "resource={id_out} bytes={} width={} height={}", resource.bytes(), resource.width, resource.height));
+        call.args[2] = resource.metrics.map_or(0, |metrics| metrics as *const Metrics as u64);
         resources.insert(id_out, resource);
         call.args[1] = id_out;
         return Ok(());
@@ -291,8 +316,8 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             }
             // A miss may restore a snapshot written by the preceding stream.
             // Order a stream or per-thread owner change before releasing Vulkan.
-            order_stream_change(resource.previous_stream, (a, std::thread::current().id()),
-                || native("cuCtxSynchronize", &[]))?;
+            track_stream_change(resource.previous_stream, (a, std::thread::current().id()),
+                resource.metrics, || native("cuCtxSynchronize", &[]))?;
             let epoch = resource.epoch.checked_add(1).ok_or(FAILED)?;
             if resource.pair.release(epoch)? {
                 resource.epoch = epoch;

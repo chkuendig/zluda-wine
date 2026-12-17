@@ -201,7 +201,7 @@ fn stats_on_child() { unsafe {
     let word = |offset: usize| u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap());
     assert_eq!(word(0), MAGIC);
     assert_eq!(word(8), u64::from(VERSION) | (u64::from(std::process::id()) << 32));
-    assert_eq!(word(16) & 0xffff_ffff, COUNTERS as u64);
+    assert_eq!(word(16) & 0xffff_ffff, BLOCK_COUNTERS as u64);
     for (counter, value) in expected { assert_eq!(word(24 + 8 * counter as usize), value, "{counter:?}"); }
     println!("STATS CHILD PASS");
 }}

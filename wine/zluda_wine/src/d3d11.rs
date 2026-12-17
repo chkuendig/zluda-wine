@@ -46,7 +46,11 @@ const _:()={
 #[cfg(windows)]
 pub mod vk {
     use super::*;
-    use crate::{cuda::CUerror, wow64_protocol::VkRelayImage};
+    use crate::{cuda::CUerror, graphics_metrics::{measure, Metrics, Span}, wow64_protocol::VkRelayImage};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum QueueAccess { Map, Unmap, Seed }
 
     const SURFACE: Guid = Guid {a:0x5546cf8c,b:0x77e7,c:0x4341,d:[0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d]};
     const DEVICE1: Guid = Guid {a:0xe2ef5fa5,b:0xdc21,c:0x4af7,d:[0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x24]};
@@ -135,18 +139,31 @@ pub mod vk {
             invoke!(self.device.0,5,(usize,*const u32,u32,u32)->(),self.surface.0,color.as_ptr(),hint,layout);
         }
 
-        pub unsafe fn submit_group<T>(&self, submit: impl FnOnce() -> T) -> T {
+        pub(crate) unsafe fn submit_group<T>(&self, diagnostic: Option<(&Metrics, QueueAccess)>, submit: impl FnOnce() -> T) -> T {
             let device = self.device.0;
-            invoke!(device,6,()->(),);
+            measure(diagnostic.map(|(metrics, _)| metrics), Span::Flush, || invoke!(device,6,()->(),));
+            let waiting = diagnostic.map(|_| Instant::now());
             invoke!(device,7,()->(),);
+            let holding = diagnostic.map(|_| Instant::now());
             let result = submit();
             invoke!(device,8,()->(),);
+            if let (Some((metrics, access)), Some(waiting), Some(holding)) = (diagnostic, waiting, holding) {
+                let held_ns = u64::try_from(holding.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let (wait_span, hold_span) = match access {
+                    QueueAccess::Map => (Span::MapLockWait, Span::MapLockHold),
+                    QueueAccess::Unmap => (Span::UnmapLockWait, Span::UnmapLockHold),
+                    QueueAccess::Seed => (Span::SeedLockWait, Span::SeedLockHold),
+                };
+                metrics.record_ns(wait_span,
+                    u64::try_from(holding.duration_since(waiting).as_nanos()).unwrap_or(u64::MAX));
+                metrics.record_ns(hold_span, held_ns);
+            }
             result
         }
 
-        pub unsafe fn submit<T>(&self, layout: u32, submit: impl FnOnce() -> T) -> T {
+        pub unsafe fn submit<T>(&self, layout: u32, metrics: Option<&Metrics>, submit: impl FnOnce() -> T) -> T {
             self.prepare_layout(layout);
-            self.submit_group(submit)
+            self.submit_group(metrics.map(|metrics| (metrics, QueueAccess::Seed)), submit)
         }
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Shared staging and submissions on DXVK’s graphics queue.
 use super::{graphics_memory::{abandon_return, wait_native_return, ImportLog}, graphics_gate::{PollRecord, RING}, *};
+use crate::graphics_metrics::{measure, CopyKind, Metrics, Span};
 use ash::{vk::{self, Handle}, Device, Instance};
 use crate::unix_stats::{record_interop, Interop};
 use std::{
@@ -291,10 +292,18 @@ unsafe fn submit_queue(device: &Device, queue: vk::Queue, commands: &[Submission
     vk_result(device.queue_submit(queue, &submits, vk::Fence::null()))
 }
 
+pub(super) struct MeasuredReturn {
+    pub metrics: &'static Metrics,
+    pub recorded: Instant,
+    pub bytes: u64,
+    pub publish: bool,
+}
+
 struct ReturnJob {
     epoch: u32,
     token: u32,
     polls: Option<PollRecord>,
+    measured: Option<MeasuredReturn>,
 }
 
 #[derive(Default)]
@@ -376,6 +385,16 @@ impl Worker {
                     },
                 );
                 super::graphics_relay::record_return(abandoned.is_none() && result.is_ok());
+                if let Some(sample) = job.measured.filter(|_| abandoned.is_none() && result.is_ok()) {
+                    sample.metrics.finish(Span::ReturnEventToSignal, sample.recorded);
+                    // The event covers the scratch-copy kernels and the poll
+                    // record is complete. A miss restores the previous snapshot.
+                    sample.metrics.copy(CopyKind::Scratch, sample.bytes);
+                    if poll_receipt.is_some_and(|(_, _, matched, ..)| matched) {
+                        sample.metrics.copy(CopyKind::Snapshot, sample.bytes);
+                        if sample.publish { sample.metrics.copy(CopyKind::Publish, sample.bytes); }
+                    }
+                }
                 // No diagnostic file I/O can delay a graphics signal.
                 if let Some((count_only, same_epoch, marker_matched, epoch, count, begin, ready, matched)) = poll_receipt {
                     if !marker_matched {
@@ -619,7 +638,8 @@ impl Pair {
             || vk_result(device.queue_submit(self.vk.queue, &[submit], self.seed_fence)), record_interop)?;
         self.safe_to_destroy = false;
         self.seed_submitted = true;
-        match device.wait_for_fences(&[self.seed_fence], true, REGISTRATION_SEED_NS) {
+        match measure(crate::unix_stats::graphics_metrics(), Span::SeedFenceWait,
+            || device.wait_for_fences(&[self.seed_fence], true, REGISTRATION_SEED_NS)) {
             Ok(()) => Ok(true),
             Err(vk::Result::TIMEOUT) => Ok(false),
             Err(error) => Err(error.as_raw()),
@@ -638,7 +658,8 @@ impl Pair {
             // A registration seed may have timed out without cancelling
             // its submitted command. Slot zero cannot reset it while live.
             if !vk_result(device.get_fence_status(self.seed_fence))? {
-                vk_result(device.wait_for_fences(&[self.seed_fence], true, RING_WAIT_NS))?;
+                vk_result(measure(crate::unix_stats::graphics_metrics(), Span::SeedFenceWait,
+                    || device.wait_for_fences(&[self.seed_fence], true, RING_WAIT_NS)))?;
             }
             self.seed_submitted = false;
         }
@@ -650,7 +671,8 @@ impl Pair {
                 self.log.record("native.ring_back_pressure", 0, format_args!("epoch={epoch} slot_epoch={}", slot.epoch));
                 let info = vk::SemaphoreWaitInfo::default().semaphores(std::slice::from_ref(&self.delivered))
                     .values(std::slice::from_ref(&value));
-                if let Err(status) = device.wait_semaphores(&info, RING_WAIT_NS) {
+                if let Err(status) = measure(crate::unix_stats::graphics_metrics(), Span::RingWait,
+                    || device.wait_semaphores(&info, RING_WAIT_NS)) {
                     if self.lost() { return Ok(false); }
                     return Err(status.as_raw());
                 }
@@ -692,10 +714,15 @@ impl Pair {
     }
 
     pub(super) fn post(&mut self, epoch: u32, token: u32, polls: Option<PollRecord>) -> Answer {
+        self.post_measured(epoch, token, polls, None)
+    }
+
+    pub(super) fn post_measured(&mut self, epoch: u32, token: u32, polls: Option<PollRecord>,
+                                measured: Option<MeasuredReturn>) -> Answer {
         let result = if self.epoch != epoch || self.posted.checked_add(1) != Some(epoch) || token == 0 {
             Err(INVALID)
         } else {
-            self.worker.as_ref().ok_or(FAILED).and_then(|worker| worker.post(ReturnJob { epoch, token, polls }))
+            self.worker.as_ref().ok_or(FAILED).and_then(|worker| worker.post(ReturnJob { epoch, token, polls, measured }))
         };
         if result.is_err() {
             // No queue wait was submitted for this unaccepted token. Revoke

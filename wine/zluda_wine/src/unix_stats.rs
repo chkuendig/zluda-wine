@@ -23,7 +23,7 @@
 //! covered: graph launches and stream capture, memory released implicitly by
 //! context teardown, v1 2D/3D copy descriptors and v1 arrays, and the shared
 //! buffers the bridge allocates for graphics resources.
-use crate::unixlib::{self, Call};
+use crate::{graphics_metrics::{self, Metrics}, unixlib::{self, Call}};
 use std::{collections::HashMap, ffi::{c_char, c_void, CStr}, sync::{Mutex, OnceLock,
     atomic::{fence, AtomicPtr, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}}}};
 
@@ -51,6 +51,7 @@ pub enum Counter {
     ReturnFailures,
 }
 pub const COUNTERS: usize = 14;
+pub const BLOCK_COUNTERS: usize = COUNTERS + graphics_metrics::SLOTS;
 
 #[repr(C)]
 pub struct Block {
@@ -60,9 +61,11 @@ pub struct Block {
     pub counters: u32,
     pub reserved: u32,
     pub values: [AtomicU64; COUNTERS],
+    metrics: Metrics,
 }
 const _: () = assert!(std::mem::size_of::<Block>() <= BYTES);
 const _: () = assert!(std::mem::offset_of!(Block, values) == 24);
+const _: () = assert!(std::mem::size_of::<Block>() == 24 + 8 * BLOCK_COUNTERS);
 
 const UNDECIDED: u8 = 0;
 const OFF: u8 = 1;
@@ -116,7 +119,7 @@ unsafe fn map_block() -> bool {
     let block = memory.cast::<Block>();
     std::ptr::addr_of_mut!((*block).version).write(VERSION);
     std::ptr::addr_of_mut!((*block).pid).write(std::process::id());
-    std::ptr::addr_of_mut!((*block).counters).write(COUNTERS as u32);
+    std::ptr::addr_of_mut!((*block).counters).write(BLOCK_COUNTERS as u32);
     fence(Release);
     std::ptr::addr_of_mut!((*block).magic).write(MAGIC);
     BLOCK.store(block, Release);
@@ -124,6 +127,10 @@ unsafe fn map_block() -> bool {
 }
 
 fn block() -> Option<&'static Block> { unsafe { BLOCK.load(Acquire).as_ref() } }
+
+pub(crate) fn graphics_metrics() -> Option<&'static Metrics> {
+    if enabled() { block().map(|block| &block.metrics) } else { None }
+}
 fn add(counter: Counter, value: u64) {
     if let Some(block) = block() { block.values[counter as usize].fetch_add(value, Relaxed); }
 }

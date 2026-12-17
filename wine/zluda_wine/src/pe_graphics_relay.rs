@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! D3D11 texture arrays using the shared Vulkan/HIP graphics handoff.
 use super::*;
-use crate::{graphics_relay_protocol as relay, pe_wrappers::submit};
+use crate::{graphics_metrics::{measure, Metrics, Span}, graphics_relay_protocol as relay, pe_wrappers::submit};
 pub(super) use crate::wow64_protocol::graphics_oracle as oracle;
 
 pub(super) struct Resource {
     interop: com::vk::Interop,
     layout: u32,
     id: u64,
+    metrics: Option<&'static Metrics>,
 }
 
 unsafe fn call(operation: u64, id: u64, a: u64, b: u64) -> Result<unixlib::Call, CUerror> {
@@ -24,8 +25,11 @@ impl Resource {
         let response = call(relay::PREPARE, unixlib::pack(&request as *const _), 0, 0)?;
         let id = response.args[1];
         if id == 0 { return Err(CUerror::UNKNOWN); }
-        let resource = Self {interop,layout:image.layout,id};
-        if let Err(error) = protected(t, || resource.interop.submit(resource.layout, || call(relay::SEED,id,0,0))) {
+        // The Unix stats block is mapped in this PE64 process and
+        // stays alive until process exit. Zero means stats are off.
+        let metrics = (response.args[2] as *const Metrics).as_ref();
+        let resource = Self {interop,layout:image.layout,id,metrics};
+        if let Err(error) = protected(t, || resource.interop.submit(resource.layout, resource.metrics, || call(relay::SEED,id,0,0))) {
             let _ = resource.close();
             return Err(error);
         }
@@ -55,6 +59,13 @@ unsafe fn reference(t: &super::Resource) -> CUresult {
 
 pub(super) unsafe fn transfer_batch(resources: &[&super::Resource], stream: CUstream, ptsz: bool,
     unmap: bool) -> CUresult {
+    let metrics = resources.first().and_then(|resource| resource.shared.as_ref()?.metrics);
+    if let Some(metrics) = metrics { metrics.batch(unmap, resources.len()); }
+    measure(metrics, if unmap { Span::UnmapBatch } else { Span::MapBatch },
+        || transfer(resources, stream, ptsz, unmap))
+}
+
+unsafe fn transfer(resources: &[&super::Resource], stream: CUstream, ptsz: bool, unmap: bool) -> CUresult {
     let stream = match unixlib::pack(stream) {
         0 if ptsz => 2,
         0 | 1 => 0,
@@ -76,7 +87,8 @@ pub(super) unsafe fn transfer_batch(resources: &[&super::Resource], stream: CUst
             for (_, resource, _) in group {
                 resource.interop.prepare_layout(resource.layout);
             }
-            main.interop.submit_group(|| {
+            let access = if unmap { com::vk::QueueAccess::Unmap } else { com::vk::QueueAccess::Map };
+            main.interop.submit_group(main.metrics.map(|metrics| (metrics, access)), || {
                 call(relay::BEGIN_BATCH,0,0,0)?;
                 let staged: CUresult = (|| {
                     for (t, resource, publish) in group {
