@@ -43,7 +43,9 @@ unsafe extern "system" fn retire(payload: usize, status: i32) {
 
 unsafe fn ordered_batch(main: &Resource, count: usize, unmap: bool, stage: impl FnOnce() -> CUresult) -> CUresult {
     let stats = ordered_stats();
+    let flush_start = stats.then(std::time::Instant::now);
     main.interop.flush_producer();
+    let flush_ns = flush_start.map_or(0, |start| start.elapsed().as_nanos() as u64);
     call(relay::ORDERED_BEGIN,0,u64::from(unmap),count as u64)?;
     if let Err(error) = stage() {
         let _ = call(relay::ORDERED_ABORT,0,0,0);
@@ -66,7 +68,9 @@ unsafe fn ordered_batch(main: &Resource, count: usize, unmap: bool, stage: impl 
     if let Some(start) = start {
         let ns = start.elapsed().as_nanos() as u64;
         let mut row = unixlib::Call::new(relay::CALL);
-        row.args[..5].copy_from_slice(&[relay::ORDERED_ADMISSION,u64::from(unmap),ns,u64::from(status as u32),sequence]);
+        row.args[..6].copy_from_slice(&[
+            relay::ORDERED_ADMISSION, u64::from(unmap), ns, u64::from(status as u32), sequence, flush_ns,
+        ]);
         let _ = submit(&mut row);
     }
     if status != 0 {
@@ -81,7 +85,7 @@ unsafe fn record_path(active: bool) {
     static ACTIVE: AtomicBool = AtomicBool::new(false);
     static FALLBACK: AtomicBool = AtomicBool::new(false);
     let emitted = if active { &ACTIVE } else { &FALLBACK };
-    if !emitted.swap(true, Ordering::Relaxed) {
+    if !emitted.load(Ordering::Relaxed) && !emitted.swap(true, Ordering::Relaxed) {
         let _ = call(relay::ORDERED_PATH,u64::from(active),0,0);
     }
 }

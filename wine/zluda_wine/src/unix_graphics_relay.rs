@@ -288,7 +288,7 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             return Ok(());
         }
         relay::ORDERED_ADMISSION => {
-            super::native_vk::ordered_metric("ordered.admission", id != 0, a, b as i32, call.args[4], 0);
+            super::native_vk::ordered_metric("ordered.admission", id != 0, a, b as i32, call.args[4], 0, call.args[5]);
             return Ok(());
         }
         _ => (),

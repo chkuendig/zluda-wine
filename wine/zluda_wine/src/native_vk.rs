@@ -364,7 +364,7 @@ pub(super) unsafe fn retire_external(pointer: usize, status: i32) {
     }
     if prepared.measure {
         ordered_metric("ordered.worker", prepared.uses.acquire, prepared.lock_wait_ns, status,
-            prepared.sequence, prepared.service_ns);
+            prepared.sequence, prepared.service_ns, 0);
     }
 }
 
@@ -373,10 +373,10 @@ pub(super) fn ordered_path(active: bool) {
 }
 
 pub(super) fn ordered_metric(stage: &str, acquire: bool, elapsed_ns: u64, status: i32,
-    sequence: u64, service_ns: u128,
+    sequence: u64, service_ns: u128, flush_ns: u64,
 ) {
     ordered_log(stage, status, format_args!(
-        "phase={} elapsed_ns={elapsed_ns} sequence={sequence} service_ns={service_ns}", if acquire { "unmap" } else { "map" }));
+        "phase={} elapsed_ns={elapsed_ns} sequence={sequence} service_ns={service_ns} flush_ns={flush_ns}", if acquire { "unmap" } else { "map" }));
 }
 
 fn ordered_log(stage: &str, status: i32, fields: std::fmt::Arguments<'_>) {
