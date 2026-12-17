@@ -51,6 +51,25 @@ pub mod vk {
     const SURFACE: Guid = Guid {a:0x5546cf8c,b:0x77e7,c:0x4341,d:[0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d]};
     const DEVICE1: Guid = Guid {a:0xe2ef5fa5,b:0xdc21,c:0x4af7,d:[0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x24]};
 
+    const ORDERED_SUBMISSION: Guid = Guid {a:0x8bb9b0d1,b:0x7145,c:0x4c37,d:[0xb1,0xac,0x97,0xd5,0x43,0x2c,0xc4,0x23]};
+
+    #[repr(C)]
+    pub struct ExternalBatch {
+        pub size: u32,
+        pub version: u32,
+        pub flags: u32,
+        pub reserved: u32,
+        pub payload: usize,
+        pub submit: unsafe extern "system" fn(usize, u64) -> i32,
+        pub retire: unsafe extern "system" fn(usize, i32),
+    }
+
+    const _: () = {
+        assert!(std::mem::size_of::<ExternalBatch>() == 40);
+        assert!(std::mem::offset_of!(ExternalBatch, payload) == 16);
+        assert!(std::mem::offset_of!(ExternalBatch, retire) == 32);
+    };
+
     #[repr(C)]
     #[derive(Default)]
     struct ImageInfo {
@@ -88,10 +107,11 @@ pub mod vk {
     pub struct Interop {
         device: Owned,
         surface: Owned,
+        ordered: Owned,
     }
 
     impl Interop {
-        pub unsafe fn surface(texture: usize, width: u32, height: u32)
+        pub unsafe fn surface(texture: usize, width: u32, height: u32, ordered_opt_in: bool)
             -> Result<(Self, [u64; 6], VkRelayImage), CUerror>
         {
             let mut surface = Owned(0);
@@ -124,7 +144,11 @@ pub mod vk {
             }
             let image = VkRelayImage {handle:[handle as u32, (handle >> 32) as u32],
                 layout, format:info.format, width, height};
-            Ok((Self {device, surface}, [instance, physical, logical, queue, u64::from(family), u64::from(index)], image))
+            let mut ordered = Owned(0);
+            if ordered_opt_in && query(base.0, &ORDERED_SUBMISSION, &mut ordered.0) != 0 {
+                ordered = Owned(0);
+            }
+            Ok((Self {device, surface, ordered}, [instance, physical, logical, queue, u64::from(family), u64::from(index)], image))
         }
 
         pub fn device_key(&self) -> usize { self.device.0 }
@@ -133,6 +157,16 @@ pub mod vk {
             let color = [1u32, 0, 1, 0, 1];
             let hint = if layout == 1 { 6 } else { 1 };
             invoke!(self.device.0,5,(usize,*const u32,u32,u32)->(),self.surface.0,color.as_ptr(),hint,layout);
+        }
+
+        pub fn has_ordered_submission(&self) -> bool { self.ordered.0 != 0 }
+
+        pub unsafe fn flush_producer(&self) {
+            invoke!(self.device.0,6,()->(),);
+        }
+
+        pub unsafe fn enqueue(&self, batch: &ExternalBatch) -> i32 {
+            invoke!(self.ordered.0,11,(*const ExternalBatch)->i32,batch)
         }
 
         pub unsafe fn submit_group<T>(&self, submit: impl FnOnce() -> T) -> T {

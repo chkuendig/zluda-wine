@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! D3D11 texture arrays using the shared Vulkan/HIP graphics handoff.
 use super::*;
-use crate::{graphics_relay_protocol as relay, pe_wrappers::submit};
+use crate::{graphics_relay_protocol as relay, pe_wrappers::{direct, submit}};
 pub(super) use crate::wow64_protocol::graphics_oracle as oracle;
 
 pub(super) struct Resource {
@@ -17,9 +17,65 @@ unsafe fn call(operation: u64, id: u64, a: u64, b: u64) -> Result<unixlib::Call,
     Ok(call)
 }
 
+fn ordered_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZLUDA_WINE_B3_FIFO").is_some_and(|value| value == "1")
+        && unsafe { os::pin(execute as *const ()) })
+}
+
+fn ordered_stats() -> bool {
+    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STATS.get_or_init(|| std::env::var_os("ZLUDA_WINE_B3_STATS").is_some_and(|value| value == "1"))
+}
+
+unsafe extern "system" fn execute(payload: usize, lock_wait_ns: u64) -> i32 {
+    let mut call = unixlib::Call::new(relay::CALL);
+    call.args[..3].copy_from_slice(&[relay::ORDERED_SUBMIT, payload as u64, lock_wait_ns]);
+    if direct(&mut call) == 0 && call.result == 0 { call.args[4] as i32 } else { -4 }
+}
+
+unsafe extern "system" fn retire(payload: usize, status: i32) {
+    let mut call = unixlib::Call::new(relay::CALL);
+    call.args[..3].copy_from_slice(&[relay::ORDERED_RETIRE, payload as u64, u64::from(status as u32)]);
+    let _ = direct(&mut call);
+}
+
+unsafe fn ordered_batch(main: &Resource, count: usize, unmap: bool, stage: impl FnOnce() -> CUresult) -> CUresult {
+    let stats = ordered_stats();
+    main.interop.flush_producer();
+    call(relay::ORDERED_BEGIN,0,u64::from(unmap),count as u64)?;
+    if let Err(error) = stage() {
+        let _ = call(relay::ORDERED_ABORT,0,0,0);
+        return Err(error);
+    }
+    let payload = match call(relay::ORDERED_SEAL,0,u64::from(stats),0) {
+        Ok(sealed) => sealed.args[4] as usize,
+        Err(error) => {
+            let _ = call(relay::ORDERED_ABORT,0,0,0);
+            return Err(error);
+        }
+    };
+    if payload == 0 { return Ok(()); }
+    let descriptor = com::vk::ExternalBatch {
+        size: std::mem::size_of::<com::vk::ExternalBatch>() as u32,
+        version: 1, reserved: 0, flags: u32::from(stats), payload, submit: execute, retire,
+    };
+    let start = stats.then(std::time::Instant::now);
+    let status = main.interop.enqueue(&descriptor);
+    if let Some(start) = start {
+        let ns = start.elapsed().as_nanos() as u64;
+        let _ = call(relay::ORDERED_ADMISSION,u64::from(unmap),ns,u64::from(status as u32));
+    }
+    if status != 0 {
+        retire(payload, -4);
+        return Err(CUerror::UNKNOWN);
+    }
+    Ok(())
+}
+
 impl Resource {
     pub(super) unsafe fn open(t: &super::Resource) -> Result<Self, CUerror> {
-        let (interop, client, image) = protected(t, || com::vk::Interop::surface(t.texture,t.width,t.height))?;
+        let (interop, client, image) = protected(t, || com::vk::Interop::surface(t.texture,t.width,t.height,ordered_enabled()))?;
         let request = relay::ArrayRequest {client,image,array:t.array as u64};
         let response = call(relay::PREPARE, unixlib::pack(&request as *const _), 0, 0)?;
         let id = response.args[1];
@@ -61,6 +117,11 @@ pub(super) unsafe fn transfer_batch(resources: &[&super::Resource], stream: CUst
         stream => stream,
     };
     let oracle = oracle();
+    if resources.len() > relay::ORDERED_MAX_RESOURCES && resources.iter().any(|t|
+        t.shared.as_ref().is_some_and(|resource| resource.interop.has_ordered_submission()))
+    {
+        return Err(CUerror::INVALID_VALUE);
+    }
     let mut groups = std::collections::BTreeMap::<usize, Vec<_>>::new();
     for t in resources {
         let resource = t.shared.as_ref().ok_or(CUerror::INVALID_HANDLE)?;
@@ -72,37 +133,52 @@ pub(super) unsafe fn transfer_batch(resources: &[&super::Resource], stream: CUst
     for group in groups.values() {
         let (first, main, _) = group[0];
         let mut ready = Vec::with_capacity(group.len());
-        protected(first, || {
+        let ordered = main.interop.has_ordered_submission();
+        let stage = || {
+            for (t, resource, publish) in group {
+                if unmap {
+                    call(relay::ACQUIRE,resource.id,*publish,0)?;
+                    ready.push((*t, resource, *publish));
+                } else if call(relay::RELEASE,resource.id,stream,0)?.args[2] != 0 {
+                    ready.push((*t, resource, *publish));
+                }
+            }
+            Ok(())
+        };
+        let result = protected(first, || {
             for (_, resource, _) in group {
                 resource.interop.prepare_layout(resource.layout);
             }
-            main.interop.submit_group(|| {
-                call(relay::BEGIN_BATCH,0,0,0)?;
-                let staged: CUresult = (|| {
-                    for (t, resource, publish) in group {
-                        if unmap {
-                            call(relay::ACQUIRE,resource.id,*publish,0)?;
-                            ready.push((*t, resource, *publish));
-                        } else if call(relay::RELEASE,resource.id,stream,0)?.args[2] != 0 {
-                            ready.push((*t, resource, *publish));
-                        }
-                    }
-                    Ok(())
-                })();
-                let submitted = call(relay::END_BATCH,0,0,0).map(|_| ());
-                staged.and(submitted)
-            })
-        })?;
-        for (t, resource, publish) in ready {
-            if !unmap {
-                if oracle { reference(t)?; }
-                call(relay::UPLOAD,resource.id,stream,if oracle { t.pixels as u64 } else { 0 })?;
-            } else if oracle && publish != 0 {
-                snapshot(t,true);
-                reference(t)?;
-                call(relay::COMPARE_OUTPUT,resource.id,t.pixels as u64,0)?;
+            if ordered {
+                ordered_batch(main, group.len(), unmap, stage)
+            } else {
+                main.interop.submit_group(|| {
+                    call(relay::BEGIN_BATCH,0,0,0)?;
+                    let mut stage = stage;
+                    let staged = stage();
+                    let submitted = call(relay::END_BATCH,0,0,0).map(|_| ());
+                    staged.and(submitted)
+                })
+            }
+        }).and_then(|()| {
+            for (t, resource, publish) in ready {
+                if !unmap {
+                    if oracle { reference(t)?; }
+                    call(relay::UPLOAD,resource.id,stream,if oracle { t.pixels as u64 } else { 0 })?;
+                } else if oracle && publish != 0 {
+                    snapshot(t,true);
+                    reference(t)?;
+                    call(relay::COMPARE_OUTPUT,resource.id,t.pixels as u64,0)?;
+                }
+            }
+            Ok(())
+        });
+        if ordered && result.is_err() {
+            for (_, resource, _) in group {
+                let _ = call(relay::ORDERED_QUARANTINE,resource.id,0,0);
             }
         }
+        result?;
     }
     Ok(())
 }

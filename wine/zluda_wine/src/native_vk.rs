@@ -222,6 +222,7 @@ struct QueueBatch {
 
 thread_local! {
     static QUEUE_BATCH: RefCell<Option<Option<QueueBatch>>> = const { RefCell::new(None) };
+    static EXTERNAL_USES: RefCell<Option<ExternalUses>> = const { RefCell::new(None) };
 }
 
 pub(super) fn begin_batch() -> Answer {
@@ -239,6 +240,145 @@ pub(super) unsafe fn end_batch() -> Answer {
             record_interop)?;
     }
     Ok(())
+}
+
+struct ExternalRef {
+    state: Arc<WorkerState>,
+    polls: PollRecord,
+}
+
+struct ExternalUses {
+    resources: Vec<ExternalRef>,
+    acquire: bool,
+}
+
+impl ExternalUses {
+    fn healthy(&self) -> bool {
+        self.resources.iter().all(|resource| !resource.state.failed.load(Ordering::Acquire))
+    }
+
+    fn fail(&self) {
+        for resource in &self.resources {
+            resource.state.external_failed.store(true, Ordering::Release);
+            resource.state.failed.store(true, Ordering::Release);
+            // Pending references keep the mapped host words alive until retirement.
+            unsafe { resource.polls.revoke(); }
+        }
+    }
+}
+
+impl Drop for ExternalUses {
+    fn drop(&mut self) {
+        for resource in &self.resources {
+            resource.state.external_pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+// The arrays and each Submission's fields are heap-owned. These raw references
+// remain stable as the batch is handed across to DXVK's single submit worker.
+struct PreparedExternalBatch {
+    batch: QueueBatch,
+    _timelines: Box<[vk::TimelineSemaphoreSubmitInfo<'static>]>,
+    submits: Box<[vk::SubmitInfo<'static>]>,
+    uses: ExternalUses,
+    measure: bool,
+    lock_wait_ns: u64,
+}
+
+impl PreparedExternalBatch {
+    fn new(batch: QueueBatch, uses: ExternalUses, measure: bool) -> Self {
+        static TRANSFER: vk::PipelineStageFlags = vk::PipelineStageFlags::TRANSFER;
+        let mut timelines = vec![vk::TimelineSemaphoreSubmitInfo::default(); batch.commands.len()].into_boxed_slice();
+        let mut submits = vec![vk::SubmitInfo::default(); batch.commands.len()].into_boxed_slice();
+        for ((entry, timeline), info) in batch.commands.iter().zip(timelines.iter_mut()).zip(submits.iter_mut()) {
+            if let Some((semaphore, value)) = &entry.wait {
+                timeline.wait_semaphore_value_count = 1;
+                timeline.p_wait_semaphore_values = value;
+                info.wait_semaphore_count = 1;
+                info.p_wait_semaphores = semaphore;
+                info.p_wait_dst_stage_mask = &TRANSFER;
+            }
+            if let Some((semaphore, value)) = &entry.signal {
+                timeline.signal_semaphore_value_count = 1;
+                timeline.p_signal_semaphore_values = value;
+                info.signal_semaphore_count = 1;
+                info.p_signal_semaphores = semaphore;
+            }
+            info.command_buffer_count = 1;
+            info.p_command_buffers = &entry.command;
+            info.p_next = std::ptr::from_ref(timeline).cast();
+        }
+        Self { batch, _timelines: timelines, submits, uses, measure, lock_wait_ns: 0 }
+    }
+}
+
+pub(super) fn begin_external(acquire: bool, count: usize) -> Answer {
+    if count == 0 || count > crate::graphics_relay_protocol::ORDERED_MAX_RESOURCES {
+        return Err(INVALID);
+    }
+    begin_batch()?;
+    EXTERNAL_USES.with_borrow_mut(|uses| {
+        *uses = Some(ExternalUses { resources: Vec::with_capacity(count), acquire });
+    });
+    Ok(())
+}
+
+pub(super) fn abort_external() {
+    QUEUE_BATCH.with_borrow_mut(Option::take);
+    if let Some(uses) = EXTERNAL_USES.with_borrow_mut(Option::take) { uses.fail(); }
+}
+
+pub(super) fn seal_external(measure: bool) -> Result<usize, i32> {
+    let uses = EXTERNAL_USES.with_borrow_mut(Option::take).ok_or(INVALID)?;
+    let Some(batch) = QUEUE_BATCH.with_borrow_mut(Option::take).ok_or(INVALID)? else {
+        return Ok(0);
+    };
+    Ok(Box::into_raw(Box::new(PreparedExternalBatch::new(batch, uses, measure))) as usize)
+}
+
+pub(super) unsafe fn submit_external(pointer: usize, lock_wait_ns: u64) -> i32 {
+    let prepared = &mut *(pointer as *mut PreparedExternalBatch);
+    prepared.lock_wait_ns = lock_wait_ns;
+    if !prepared.uses.healthy() {
+        return vk::Result::ERROR_DEVICE_LOST.as_raw();
+    }
+    prepared.batch.device.queue_submit(prepared.batch.queue, &prepared.submits, vk::Fence::null())
+        .map_or_else(vk::Result::as_raw, |()| 0)
+}
+
+pub(super) unsafe fn retire_external(pointer: usize, status: i32) {
+    let prepared = Box::from_raw(pointer as *mut PreparedExternalBatch);
+    if status == 0 {
+        record_interop(prepared.batch.interop);
+    } else {
+        prepared.uses.fail();
+        log_default_failure("ordered.quarantine", 0, 0, status);
+    }
+    if prepared.measure {
+        ordered_metric("ordered.worker", prepared.uses.acquire, prepared.lock_wait_ns, status);
+    }
+}
+
+pub(super) fn ordered_metric(stage: &str, acquire: bool, elapsed_ns: u64, status: i32) {
+    ordered_log(stage, status, format_args!(
+        "phase={} elapsed_ns={elapsed_ns}", if acquire { "unmap" } else { "map" }));
+}
+
+fn ordered_log(stage: &str, status: i32, fields: std::fmt::Arguments<'_>) {
+    use std::sync::atomic::AtomicUsize;
+    static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+    static LOG: OnceLock<ImportLog> = OnceLock::new();
+    const LIMIT: usize = 250_000;
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed);
+    if sample > LIMIT { return; }
+    let log = LOG.get_or_init(ImportLog::open);
+    if sample == LIMIT {
+        log.record("ordered.sample_limit", FAILED, format_args!("limit={LIMIT}"));
+        return;
+    }
+    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    log.record(stage, status, format_args!("realtime_ns={} {fields}", wall.as_nanos()));
 }
 
 // Recording counters travel with their commands and count only once Vulkan
@@ -301,6 +441,8 @@ struct ReturnJob {
 struct WorkerState {
     failed: AtomicBool,
     completed: AtomicU32,
+    external_pending: AtomicU32,
+    external_failed: AtomicBool,
 }
 
 fn finish_return(
@@ -357,7 +499,7 @@ impl Worker {
                             let marker_matched = same_epoch && matched == 1;
                             super::graphics_relay::record_poll(marker_matched, ready.wrapping_sub(begin));
                             poll_receipt = Some((polls.count_only, same_epoch, marker_matched,
-                                epoch, count, begin, ready, matched));
+                                epoch, count, begin, ready, matched, polls.diagnostics_clock_khz));
                             if !same_epoch || matched > 1 { return Err(FAILED); }
                         }
                         shared.completed.store(job.epoch, Ordering::Release);
@@ -377,7 +519,12 @@ impl Worker {
                 );
                 super::graphics_relay::record_return(abandoned.is_none() && result.is_ok());
                 // No diagnostic file I/O can delay a graphics signal.
-                if let Some((count_only, same_epoch, marker_matched, epoch, count, begin, ready, matched)) = poll_receipt {
+                if let Some((count_only, same_epoch, marker_matched, epoch, count, begin, ready, matched, clock_khz)) = poll_receipt {
+                    if clock_khz != 0 {
+                        ordered_log("ordered.poll", i32::from(!same_epoch), format_args!(
+                            "epoch={epoch} token={} matched={} ticks={} clock_khz={clock_khz}",
+                            job.token, u8::from(marker_matched), ready.wrapping_sub(begin)));
+                    }
                     if !marker_matched {
                         if !log.enabled() {
                             log_default_failure("native.marker_timeout", job.epoch, job.token, FAILED);
@@ -523,6 +670,45 @@ impl Pair {
         pair.seed_fence = vk_result(device.create_fence(&vk::FenceCreateInfo::default(), None))?;
         pair.worker = Some(Worker::start(device, pair.returned)?);
         Ok((pair, [input, output, flag], pci))
+    }
+
+    pub(super) fn track_external(&self, polls: Option<PollRecord>) -> Answer {
+        EXTERNAL_USES.with_borrow_mut(|uses| {
+            if let Some(uses) = uses {
+                if uses.resources.len() == uses.resources.capacity() { return Err(INVALID); }
+                let state = &self.worker.as_ref().ok_or(FAILED)?.state;
+                let polls = polls.ok_or(FAILED)?;
+                state.external_pending.fetch_add(1, Ordering::AcqRel);
+                uses.resources.push(ExternalRef { state: Arc::clone(state), polls });
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn external_failed(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| worker.state.external_failed.load(Ordering::Acquire))
+    }
+
+    pub(super) unsafe fn fail_external(&mut self, polls: Option<PollRecord>) {
+        if let Some(worker) = &self.worker {
+            worker.state.external_failed.store(true, Ordering::Release);
+            worker.state.failed.store(true, Ordering::Release);
+        }
+        if let Some(polls) = polls { polls.revoke(); }
+        self.quarantine();
+    }
+
+    pub(super) fn drain_external(&self) -> Answer {
+        let Some(worker) = &self.worker else { return Ok(()); };
+        let start = Instant::now();
+        while worker.state.external_pending.load(Ordering::Acquire) != 0 {
+            if self.external_failed() || start.elapsed().as_nanos() >= u128::from(CLOSE_NS) {
+                return Err(FAILED);
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if self.external_failed() { return Err(FAILED); }
+        Ok(())
     }
 
     pub(super) fn lost(&self) -> bool {
@@ -801,6 +987,53 @@ mod tests {
     use super::*;
     use super::super::graphics_memory::wait_for_producer;
     use std::time::Duration;
+
+    #[test]
+    fn ordered_descriptors_keep_semaphore_values_and_commands_after_move() {
+        let commands = vec![
+            Submission::new(vk::CommandBuffer::from_raw(3), None, Some((vk::Semaphore::from_raw(9), 21))),
+            Submission::new(vk::CommandBuffer::from_raw(4), Some((vk::Semaphore::from_raw(9), 21)), None),
+        ];
+        let uses = ExternalUses { resources: Vec::new(), acquire: false };
+        let batch = QueueBatch {
+            // Only construction is tested. No Vulkan entry point is called.
+            device: unsafe { Device::load_with(|_| std::ptr::null(), vk::Device::null()) },
+            queue: vk::Queue::null(), commands, interop: Interop::default(),
+        };
+        let prepared = Box::new(PreparedExternalBatch::new(batch, uses, false));
+        let token = Box::into_raw(prepared);
+        let prepared = unsafe { Box::from_raw(token) };
+        let first = &prepared.submits[0];
+        let second = &prepared.submits[1];
+        unsafe {
+            assert_eq!((*first.p_command_buffers).as_raw(), 3);
+            assert_eq!((*second.p_command_buffers).as_raw(), 4);
+            assert_eq!((*first.p_signal_semaphores).as_raw(), 9);
+            assert_eq!((*second.p_wait_semaphores).as_raw(), 9);
+            assert_eq!(*first.p_next.cast::<vk::TimelineSemaphoreSubmitInfo>().as_ref().unwrap()
+                .p_signal_semaphore_values, 21);
+            assert_eq!(*second.p_next.cast::<vk::TimelineSemaphoreSubmitInfo>().as_ref().unwrap()
+                .p_wait_semaphore_values, 21);
+        }
+    }
+
+    #[test]
+    fn ordered_resource_failure_revokes_and_retires_once() {
+        let state = Arc::new(WorkerState::default());
+        let revoked = AtomicU32::new(0);
+        state.external_pending.store(1, Ordering::Release);
+        let uses = ExternalUses { resources: vec![ExternalRef {
+            state: Arc::clone(&state), polls: PollRecord::test_record(&revoked),
+        }], acquire: true };
+        assert!(uses.healthy());
+        uses.fail();
+        assert!(!uses.healthy());
+        assert!(state.external_failed.load(Ordering::Acquire));
+        assert_eq!(state.external_pending.load(Ordering::Acquire), 1);
+        assert_eq!(revoked.load(Ordering::Acquire), 1);
+        drop(uses);
+        assert_eq!(state.external_pending.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn interop_counts_only_accepted_submissions() {

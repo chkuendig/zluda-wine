@@ -169,7 +169,6 @@ impl CallScope {fn enter()->Self {CALL_DEPTH.with(|v|v.set(v.get()+1));Self}}
 impl Drop for CallScope {fn drop(&mut self) {CALL_DEPTH.with(|v|v.set(v.get()-1));}}
 pub(crate) unsafe extern "C" fn dispatch(pointer: *mut c_void) -> i32 {
     #[cfg(test)] TRANSITIONS.with(|v|v.set(v.get()+1));
-    let _scope=CallScope::enter();
     if pointer.is_null() { return 0xc000000du32 as i32; } // STATUS_INVALID_PARAMETER
     // Check the fixed header before constructing a reference to the full
     // packet. A valid caller with an older, shorter packet is rejected first.
@@ -184,6 +183,13 @@ pub(crate) unsafe extern "C" fn dispatch(pointer: *mut c_void) -> i32 {
     }
     let call = &mut *pointer.cast::<Call>();
     if !call.valid() { return 0xc000000du32 as i32; }
+    if call.function == crate::graphics_relay_protocol::CALL
+        && call.args[0] == crate::graphics_relay_protocol::ORDERED_SUBMIT && call.args[1] != 0
+    {
+        crate::wow64_unix::graphics_relay::submit_ordered(call);
+        return 0;
+    }
+    let _scope=CallScope::enter();
     let result = if call.function == 0 {
         call.result = 0; // Handshake never loads CUDA/HIP.
         Ok(())

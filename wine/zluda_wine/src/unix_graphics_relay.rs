@@ -214,7 +214,11 @@ impl Resource {
         let mut device = -1i32;
         native("cuCtxGetDevice", &[mutable(&mut device)])?;
         ReturnEvent::record(token, device, stream as usize)?;
-        self.pair.post(self.epoch, token, gate.poll_record(self.epoch, true))?;
+        let polls = gate.poll_record(self.epoch, true).map(|mut record| {
+            if ordered_stats() { record.diagnostics_clock_khz = gate.clock_khz(); }
+            record
+        });
+        self.pair.post(self.epoch, token, polls)?;
         if self.oracle { self.pair.check(self.epoch, token)?; }
         self.previous_stream = Some(current);
         self.stream = None;
@@ -247,11 +251,40 @@ impl Resource {
     }
 }
 
+fn ordered_stats() -> bool {
+    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STATS.get_or_init(|| std::env::var_os("ZLUDA_WINE_B3_STATS").is_some_and(|value| value == "1"))
+}
+
+// The DXVK worker must never take RESOURCES, consult the current CUDA context,
+// or initialize HIP. It only submits the sealed native descriptors.
+pub(crate) unsafe fn submit_ordered(call: &mut unixlib::Call) {
+    call.args[4] = u64::from(super::native_vk::submit_external(call.args[1] as usize, call.args[2]) as u32);
+    call.result = 0;
+}
+
 unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     let [operation, id, a, b, ..] = call.args;
     match operation {
         relay::BEGIN_BATCH => return super::native_vk::begin_batch(),
         relay::END_BATCH => return super::native_vk::end_batch(),
+        relay::ORDERED_BEGIN => return super::native_vk::begin_external(a != 0, b as usize),
+        relay::ORDERED_ABORT => {
+            super::native_vk::abort_external();
+            return Ok(());
+        }
+        relay::ORDERED_SEAL => {
+            call.args[4] = super::native_vk::seal_external(a != 0)? as u64;
+            return Ok(());
+        }
+        relay::ORDERED_RETIRE => {
+            super::native_vk::retire_external(id as usize, a as i32);
+            return Ok(());
+        }
+        relay::ORDERED_ADMISSION => {
+            super::native_vk::ordered_metric("ordered.admission", id != 0, a, b as i32);
+            return Ok(());
+        }
         _ => (),
     }
     if operation == relay::REGISTER_REFUSED {
@@ -274,6 +307,16 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     }
     let resource = resources.get_mut(&id).ok_or(INVALID_HANDLE)?;
     if current_context()? != resource.context { return Err(INVALID_CONTEXT); }
+    if operation == relay::ORDERED_QUARANTINE {
+        let polls = resource.gate.as_ref().and_then(|gate| gate.poll_record(resource.epoch, true));
+        resource.pair.fail_external(polls);
+        return Ok(());
+    }
+    if resource.pair.external_failed() {
+        resource.pair.quarantine();
+        return Err(FAILED);
+    }
+    if operation == relay::CLOSE { resource.pair.drain_external()?; }
     let result = match operation {
         relay::SEED => {
             resource.seed_available = resource.pair.seed_input()?;
@@ -294,6 +337,7 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             order_stream_change(resource.previous_stream, (a, std::thread::current().id()),
                 || native("cuCtxSynchronize", &[]))?;
             let epoch = resource.epoch.checked_add(1).ok_or(FAILED)?;
+            resource.pair.track_external(resource.gate.as_ref().and_then(|gate| gate.poll_record(epoch, true)))?;
             if resource.pair.release(epoch)? {
                 resource.epoch = epoch;
                 call.args[2] = u64::from(epoch);
@@ -310,7 +354,10 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
         relay::UPLOAD | relay::ACQUIRE if resource.pair.lost() => Ok(()),
         relay::UPLOAD => resource.upload(a, b),
         relay::RETURN => resource.return_epoch(a, b != 0).map(|token| call.args[4] = u64::from(token)),
-        relay::ACQUIRE => resource.pair.acquire(resource.epoch, a != 0),
+        relay::ACQUIRE => {
+            resource.pair.track_external(resource.gate.as_ref().and_then(|gate| gate.poll_record(resource.epoch, true)))?;
+            resource.pair.acquire(resource.epoch, a != 0)
+        }
         relay::COMPARE_OUTPUT => resource.compare(a),
         relay::CLOSE => {
             if resource.pair.lost() {

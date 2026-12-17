@@ -197,9 +197,16 @@ pub(super) struct PollRecord {
     revoked: usize,
     pub(super) epoch: u32,
     pub(super) count_only: bool,
+    pub(super) diagnostics_clock_khz: u64,
 }
 
 impl PollRecord {
+    #[cfg(test)]
+    pub(super) fn test_record(revoked: &AtomicU32) -> Self {
+        Self { address: 0, revoked: std::ptr::from_ref(revoked) as usize, epoch: 1,
+            count_only: true, diagnostics_clock_khz: 0 }
+    }
+
     // The worker observes HIP's system-release event before reading this slot.
     // The next Vulkan marker for the same slot cannot precede that observation.
     pub(super) unsafe fn read(self) -> [u64; STATS_WORDS] {
@@ -462,9 +469,11 @@ impl Gate {
     pub(super) fn poll_record(&self, epoch: u32, count_only: bool) -> Option<PollRecord> {
         self.polls.as_ref().map(|polls| PollRecord {
             address: polls.host + PollStats::offset(epoch), revoked: polls.host + REVOKED_OFFSET, epoch,
-            count_only,
+            count_only, diagnostics_clock_khz: 0,
         })
     }
+
+    pub(super) fn clock_khz(&self) -> u64 { self.max_ticks / INPUT_POLL_MS }
 
     pub(super) fn abandon_after_context_sync(&mut self) {
         self.epoch = Epoch::Idle;
