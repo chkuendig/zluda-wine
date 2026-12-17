@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Native CUDA array adapters for the shared Vulkan flag and return timeline.
 use super::{graphics_memory::{stream_is_capturing, Hip, ImportLog, ReturnEvent}, graphics_gate::Gate, native_vk::Pair, *};
-use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_metrics::{measure, CopyKind, Metrics, Span}, graphics_relay_protocol as relay};
+use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_metrics::{measure, CopyKind, Metrics, Span, WriteEvidence}, graphics_relay_protocol as relay};
 use std::{
-    collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -47,9 +47,75 @@ struct Resource {
     oracle: bool,
     log: ImportLog,
     metrics: Option<&'static Metrics>,
+    audit: ArrayAudit,
 }
 
 static RESOURCES: Mutex<BTreeMap<u64, Resource>> = Mutex::new(BTreeMap::new());
+static WRITE_AUDIT: AtomicBool = AtomicBool::new(false);
+static OPAQUE_ACCESS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct ArrayAudit {
+    mapped: Option<(u64, u64)>,
+    explicit_write: bool,
+    surface_exposed: bool,
+    opaque_alias: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ArrayAccess { Write, Surface, Alias }
+
+impl ArrayAudit {
+    fn map(&mut self, launches: u64, opaque: u64) {
+        self.mapped = Some((launches, opaque));
+        self.explicit_write = false;
+    }
+
+    fn observe(&mut self, access: ArrayAccess) {
+        // Surface aliases can outlive a map. Keep the indication until unregister.
+        match access {
+            ArrayAccess::Surface => self.surface_exposed = true,
+            ArrayAccess::Alias => self.opaque_alias = true,
+            ArrayAccess::Write => self.explicit_write |= self.mapped.is_some(),
+        }
+    }
+
+    fn classify(&self, launches: u64, opaque: u64) -> WriteEvidence {
+        let Some((start_launches, start_opaque)) = self.mapped else {
+            return WriteEvidence::Unresolved;
+        };
+        if self.explicit_write {
+            WriteEvidence::Explicit
+        } else if start_opaque != opaque || self.opaque_alias || self.surface_exposed && start_launches != launches {
+            WriteEvidence::Unresolved
+        } else {
+            WriteEvidence::NoneObserved
+        }
+    }
+}
+
+pub(crate) fn write_audit_enabled() -> bool {
+    WRITE_AUDIT.load(Ordering::Acquire)
+}
+
+pub(crate) fn opaque_array_access() {
+    OPAQUE_ACCESS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn observe_array_access(array: u64, access: ArrayAccess) {
+    if !write_audit_enabled() { return; }
+    // A contended or unusually large registry makes the observation uncertain.
+    // The diagnostic never waits for this lock or allocates on a tracked call.
+    match RESOURCES.try_lock() {
+        Ok(mut resources) if resources.len() <= 256 => {
+            if let Some(resource) = resources.values_mut().find(|resource| resource.array == array) {
+                resource.audit.observe(access);
+            }
+        }
+        _ => opaque_array_access(),
+    }
+}
+
 static NEXT_RESOURCE: Mutex<u64> = Mutex::new(1);
 static TOKEN: AtomicU32 = AtomicU32::new(1);
 static POLL_MATCHED: AtomicU64 = AtomicU64::new(0);
@@ -142,7 +208,8 @@ impl Resource {
         let mut resource = Self { pair, hip, gate:None, input:(0,0), output:(0,0), context,
             scratch:0, array:request.array, width:image.width, height:image.height, epoch:0, stream:None,
             previous_stream:None, suspended: false, seed_available: false,
-            oracle:graphics_oracle(), log, metrics: crate::unix_stats::graphics_metrics() };
+            oracle:graphics_oracle(), log, metrics: crate::unix_stats::graphics_metrics(),
+            audit: ArrayAudit::default() };
         let result = (|| {
             native("cuMemAlloc_v2", &[mutable(&mut resource.scratch), bytes as u64])?;
             resource.input = hip.import_external(input.as_raw_fd(), input_size, "payload", &resource.log)?;
@@ -206,6 +273,9 @@ impl Resource {
             self.compare(reference)?;
             self.gate.as_mut().ok_or(FAILED)?.compared();
         }
+        if self.metrics.is_some() {
+            self.audit.map(crate::unix_stats::direct_launches(), OPAQUE_ACCESS.load(Ordering::Relaxed));
+        }
         Ok(())
     }
 
@@ -220,6 +290,8 @@ impl Resource {
     }
 
     unsafe fn return_epoch(&mut self, stream: u64, publish: bool) -> Result<u32, i32> {
+        let evidence = self.metrics.map(|_| self.audit.classify(
+            crate::unix_stats::direct_launches(), OPAQUE_ACCESS.load(Ordering::Relaxed)));
         let mapped = self.stream.ok_or(INVALID)?;
         let current = (stream, std::thread::current().id());
         track_stream_change(Some(mapped), current, self.metrics, || native("cuCtxSynchronize", &[]))?;
@@ -240,6 +312,10 @@ impl Resource {
         ReturnEvent::record(token, device, stream as usize)?;
         self.pair.post_measured(self.epoch, token, gate.poll_record(self.epoch, true), measured)?;
         if self.oracle { self.pair.check(self.epoch, token)?; }
+        if let (Some(metrics), Some(evidence)) = (self.metrics, evidence) {
+            metrics.unmap_write(publish, evidence);
+            self.audit.mapped = None;
+        }
         self.previous_stream = Some(current);
         self.stream = None;
         Ok(token)
@@ -294,6 +370,7 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             "resource={id_out} bytes={} width={} height={}", resource.bytes(), resource.width, resource.height));
         call.args[2] = resource.metrics.map_or(0, |metrics| metrics as *const Metrics as u64);
         resources.insert(id_out, resource);
+        if call.args[2] != 0 { WRITE_AUDIT.store(true, Ordering::Release); }
         call.args[1] = id_out;
         return Ok(());
     }
@@ -404,5 +481,23 @@ mod tests {
         order_stream_change(Some((0, this)), (44, this), sync).unwrap();
         order_stream_change(Some((2, this)), (2, other), sync).unwrap();
         assert_eq!(waits.get(), 2);
+    }
+
+    #[test]
+    fn array_write_audit_is_per_map_and_conservative_for_surface_launches() {
+        let mut audit = ArrayAudit::default();
+        audit.observe(ArrayAccess::Write);
+        audit.map(1, 0);
+        assert_eq!(audit.classify(2, 0), WriteEvidence::NoneObserved);
+        audit.observe(ArrayAccess::Write);
+        assert_eq!(audit.classify(2, 0), WriteEvidence::Explicit);
+        audit.observe(ArrayAccess::Surface);
+        audit.map(3, 0);
+        assert_eq!(audit.classify(3, 0), WriteEvidence::NoneObserved);
+        assert_eq!(audit.classify(4, 0), WriteEvidence::Unresolved);
+        assert_eq!(audit.classify(3, 1), WriteEvidence::Unresolved);
+        audit.observe(ArrayAccess::Alias);
+        audit.map(5, 1);
+        assert_eq!(audit.classify(5, 1), WriteEvidence::Unresolved);
     }
 }

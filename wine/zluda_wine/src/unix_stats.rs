@@ -24,6 +24,7 @@
 //! context teardown, v1 2D/3D copy descriptors and v1 arrays, and the shared
 //! buffers the bridge allocates for graphics resources.
 use crate::{graphics_metrics::{self, Metrics}, unixlib::{self, Call}};
+use crate::wow64_unix::graphics_relay::{self as array_audit, ArrayAccess};
 use std::{collections::HashMap, ffi::{c_char, c_void, CStr}, sync::{Mutex, OnceLock,
     atomic::{fence, AtomicPtr, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}}}};
 
@@ -128,6 +129,10 @@ unsafe fn map_block() -> bool {
 
 fn block() -> Option<&'static Block> { unsafe { BLOCK.load(Acquire).as_ref() } }
 
+pub(super) fn direct_launches() -> u64 {
+    block().map_or(0, |block| block.values[Counter::Kernels as usize].load(Relaxed))
+}
+
 pub(crate) fn graphics_metrics() -> Option<&'static Metrics> {
     if enabled() { block().map(|block| &block.metrics) } else { None }
 }
@@ -185,8 +190,13 @@ enum Op {
     MultiDeviceLaunch,
     Map,
     Copy { counter: Counter, bytes: u8, narrow: bool },
+    ArrayCopy { counter: Counter, bytes: u8, narrow: bool },
     Copy2D,
     Copy3D,
+    SurfaceDescriptor,
+    SurfaceRef,
+    ArrayAlias,
+    OpaqueArrayAccess,
     DeviceAlloc { narrow: bool },
     PitchAlloc { narrow: bool },
     HostAlloc { narrow: bool },
@@ -225,9 +235,26 @@ fn table() -> &'static HashMap<u64, Op> {
             (&["cuMemcpy", "cuMemcpy_ptds", "cuMemcpyAsync", "cuMemcpyAsync_ptsz"], UnknownCopy, 2, false),
         ];
         for (names, counter, bytes, narrow) in copies { put(names, Op::Copy { counter, bytes, narrow }); }
+        put(&["cuMemcpyHtoA", "cuMemcpyHtoAAsync"], Op::ArrayCopy { counter: HostToDevice, bytes: 3, narrow: true });
+        put(&["cuMemcpyHtoA_v2", "cuMemcpyHtoA_v2_ptds", "cuMemcpyHtoAAsync_v2", "cuMemcpyHtoAAsync_v2_ptsz"],
+            Op::ArrayCopy { counter: HostToDevice, bytes: 3, narrow: false });
+        put(&["cuMemcpyDtoA"], Op::ArrayCopy { counter: DeviceToDevice, bytes: 3, narrow: true });
+        put(&["cuMemcpyDtoA_v2", "cuMemcpyDtoA_v2_ptds"], Op::ArrayCopy { counter: DeviceToDevice, bytes: 3, narrow: false });
+        put(&["cuMemcpyAtoA"], Op::ArrayCopy { counter: DeviceToDevice, bytes: 4, narrow: true });
+        put(&["cuMemcpyAtoA_v2", "cuMemcpyAtoA_v2_ptds"],
+            Op::ArrayCopy { counter: DeviceToDevice, bytes: 4, narrow: false });
         put(&["cuMemcpy2D_v2", "cuMemcpy2D_v2_ptds", "cuMemcpy2DUnaligned_v2", "cuMemcpy2DUnaligned_v2_ptds",
               "cuMemcpy2DAsync_v2", "cuMemcpy2DAsync_v2_ptsz"], Op::Copy2D);
         put(&["cuMemcpy3D_v2", "cuMemcpy3D_v2_ptds", "cuMemcpy3DAsync_v2", "cuMemcpy3DAsync_v2_ptsz"], Op::Copy3D);
+        put(&["cuSurfObjectCreate"], Op::SurfaceDescriptor);
+        put(&["cuSurfRefSetArray"], Op::SurfaceRef);
+        put(&["cuArrayGetPlane"], Op::ArrayAlias);
+        put(&["cuGraphLaunch", "cuGraphLaunch_ptsz",
+              "cuMemcpy2D", "cuMemcpy2DAsync", "cuMemcpy2DUnaligned", "cuMemcpy3D", "cuMemcpy3DAsync",
+              "cuMemcpy3DPeer", "cuMemcpy3DPeer_ptds", "cuMemcpy3DPeerAsync", "cuMemcpy3DPeerAsync_ptsz",
+              "cuMemcpy3DBatchAsync", "cuMemcpy3DBatchAsync_ptsz", "cuMemcpy3DBatchAsync_v2",
+              "cuMemcpy3DBatchAsync_v2_ptsz", "cuMemcpy3DWithAttributesAsync", "cuMemcpy3DWithAttributesAsync_ptsz"],
+            Op::OpaqueArrayAccess);
         put(&["cuMemAlloc_v2", "cuMemAllocManaged", "cuMemAllocAsync", "cuMemAllocAsync_ptsz",
               "cuMemAllocFromPoolAsync", "cuMemAllocFromPoolAsync_ptsz"], Op::DeviceAlloc { narrow: false });
         put(&["cuMemAlloc"], Op::DeviceAlloc { narrow: true });
@@ -274,6 +301,12 @@ struct ArrayDescriptor { width: usize, height: usize, format: u32, channels: u32
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Array3DDescriptor { width: usize, height: usize, depth: usize, format: u32, channels: u32, flags: u32 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SurfaceResourcePrefix { kind: u32, array: u64 }
+const _: () = assert!(std::mem::offset_of!(SurfaceResourcePrefix, array)
+    == std::mem::offset_of!(crate::cuda::CUDA_RESOURCE_DESC, res));
 
 /// CU_MEMORYTYPE: host 1, device 2, array 3, unified 4.
 fn direction(source: u32, destination: u32) -> Counter {
@@ -324,7 +357,9 @@ pub enum Pending {
     /// thread after the native free cannot be erased. Final either way.
     Freed,
     /// Descriptor read before forwarding; counted only on success.
-    Copy { counter: Counter, bytes: u64 },
+    Copy { counter: Counter, bytes: u64, array_dst: Option<u64> },
+    UnreadableCopy,
+    Surface(Option<u64>),
     /// Array size read before forwarding: the returned handle may overlap
     /// the caller's descriptor.
     Array { bytes: u64 },
@@ -336,10 +371,14 @@ pub unsafe fn before(call: &Call) -> Pending {
     let a = &call.args;
     match op {
         Op::Free { kind, narrow } => { take(kind, value(a[0], narrow)); Pending::Freed }
-        Op::Copy2D => read::<Memcpy2D>(a[0]).map_or(Pending::Nothing, |c| Pending::Copy {
-            counter: direction(c.src_type, c.dst_type), bytes: copy_bytes(&[c.width, c.height]) }),
-        Op::Copy3D => read::<Memcpy3D>(a[0]).map_or(Pending::Nothing, |c| Pending::Copy {
-            counter: direction(c.src_type, c.dst_type), bytes: copy_bytes(&[c.width, c.height, c.depth]) }),
+        Op::Copy2D => read::<Memcpy2D>(a[0]).map_or(Pending::UnreadableCopy, |c| Pending::Copy {
+            counter: direction(c.src_type, c.dst_type), bytes: copy_bytes(&[c.width, c.height]),
+            array_dst: (c.dst_type == 3).then_some(c.dst_array as u64) }),
+        Op::Copy3D => read::<Memcpy3D>(a[0]).map_or(Pending::UnreadableCopy, |c| Pending::Copy {
+            counter: direction(c.src_type, c.dst_type), bytes: copy_bytes(&[c.width, c.height, c.depth]),
+            array_dst: (c.dst_type == 3).then_some(c.dst_array as u64) }),
+        Op::SurfaceDescriptor if array_audit::write_audit_enabled() =>
+            Pending::Surface(read::<SurfaceResourcePrefix>(a[1]).filter(|desc| desc.kind == 0).map(|desc| desc.array)),
         Op::Array { three } => Pending::Array { bytes: if three {
             read::<Array3DDescriptor>(a[1]).map_or(0, |d| array_bytes(d.width, d.height, d.depth, d.format, d.channels))
         } else {
@@ -353,7 +392,27 @@ pub unsafe fn before(call: &Call) -> Pending {
 pub unsafe fn after(call: &Call, pending: Pending, success: bool) {
     match pending {
         Pending::Freed => return,
-        Pending::Copy { counter, bytes } => { if success { add(counter, bytes); } return; }
+        Pending::Copy { counter, bytes, array_dst } => {
+            if success {
+                add(counter, bytes);
+                if let Some(array) = array_dst.filter(|_| bytes != 0) {
+                    array_audit::observe_array_access(array, ArrayAccess::Write);
+                }
+            }
+            return;
+        }
+        Pending::UnreadableCopy => {
+            if success && array_audit::write_audit_enabled() { array_audit::opaque_array_access(); }
+            return;
+        }
+        Pending::Surface(array) => {
+            if success {
+                if let Some(array) = array {
+                    array_audit::observe_array_access(array, ArrayAccess::Surface);
+                } else { array_audit::opaque_array_access(); }
+            }
+            return;
+        }
         Pending::Array { bytes } => { if success { track(Kind::Array, output(call.args[0], false), bytes); } return; }
         Pending::Nothing => {}
     }
@@ -365,6 +424,14 @@ pub unsafe fn after(call: &Call, pending: Pending, success: bool) {
         Op::MultiDeviceLaunch => add(Counter::Kernels, value(a[1], true)),
         Op::Map => add(Counter::MappedResources, value(a[0], true)),
         Op::Copy { counter, bytes, narrow } => add(counter, value(a[bytes as usize], narrow)),
+        Op::ArrayCopy { counter, bytes, narrow } => {
+            let len = value(a[bytes as usize], narrow);
+            add(counter, len);
+            if len != 0 { array_audit::observe_array_access(a[0], ArrayAccess::Write); }
+        }
+        Op::SurfaceRef => array_audit::observe_array_access(a[1], ArrayAccess::Surface),
+        Op::ArrayAlias => array_audit::observe_array_access(a[1], ArrayAccess::Alias),
+        Op::OpaqueArrayAccess if array_audit::write_audit_enabled() => array_audit::opaque_array_access(),
         Op::DeviceAlloc { narrow } => track(Kind::Device, output(a[0], narrow), value(a[1], narrow)),
         Op::PitchAlloc { narrow } => {
             let pitch = output(a[1], narrow);
@@ -373,7 +440,8 @@ pub unsafe fn after(call: &Call, pending: Pending, success: bool) {
         Op::HostAlloc { narrow } => track(Kind::HostAllocation, output(a[0], false), value(a[1], narrow)),
         Op::HostRegister => track(Kind::HostRegistration, a[0], a[1]),
         // Frees, descriptor copies and arrays were handled through `before`.
-        Op::Free { .. } | Op::Copy2D | Op::Copy3D | Op::Array { .. } => {}
+        Op::Free { .. } | Op::Copy2D | Op::Copy3D | Op::Array { .. } | Op::SurfaceDescriptor
+        | Op::OpaqueArrayAccess => {}
     }
 }
 
