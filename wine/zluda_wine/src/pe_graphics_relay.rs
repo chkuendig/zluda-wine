@@ -2,6 +2,7 @@
 //! D3D11 texture arrays using the shared Vulkan/HIP graphics handoff.
 use super::*;
 use crate::{graphics_relay_protocol as relay, pe_wrappers::{direct, submit}};
+use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) use crate::wow64_protocol::graphics_oracle as oracle;
 
 pub(super) struct Resource {
@@ -48,8 +49,8 @@ unsafe fn ordered_batch(main: &Resource, count: usize, unmap: bool, stage: impl 
         let _ = call(relay::ORDERED_ABORT,0,0,0);
         return Err(error);
     }
-    let payload = match call(relay::ORDERED_SEAL,0,u64::from(stats),0) {
-        Ok(sealed) => sealed.args[4] as usize,
+    let (payload, sequence) = match call(relay::ORDERED_SEAL,0,u64::from(stats),0) {
+        Ok(sealed) => (sealed.args[4] as usize, sealed.args[5]),
         Err(error) => {
             let _ = call(relay::ORDERED_ABORT,0,0,0);
             return Err(error);
@@ -64,18 +65,32 @@ unsafe fn ordered_batch(main: &Resource, count: usize, unmap: bool, stage: impl 
     let status = main.interop.enqueue(&descriptor);
     if let Some(start) = start {
         let ns = start.elapsed().as_nanos() as u64;
-        let _ = call(relay::ORDERED_ADMISSION,u64::from(unmap),ns,u64::from(status as u32));
+        let mut row = unixlib::Call::new(relay::CALL);
+        row.args[..5].copy_from_slice(&[relay::ORDERED_ADMISSION,u64::from(unmap),ns,u64::from(status as u32),sequence]);
+        let _ = submit(&mut row);
     }
     if status != 0 {
         retire(payload, -4);
         return Err(CUerror::UNKNOWN);
     }
+    record_path(true);
     Ok(())
+}
+
+unsafe fn record_path(active: bool) {
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static FALLBACK: AtomicBool = AtomicBool::new(false);
+    let emitted = if active { &ACTIVE } else { &FALLBACK };
+    if !emitted.swap(true, Ordering::Relaxed) {
+        let _ = call(relay::ORDERED_PATH,u64::from(active),0,0);
+    }
 }
 
 impl Resource {
     pub(super) unsafe fn open(t: &super::Resource) -> Result<Self, CUerror> {
-        let (interop, client, image) = protected(t, || com::vk::Interop::surface(t.texture,t.width,t.height,ordered_enabled()))?;
+        let requested = ordered_enabled();
+        let (interop, client, image) = protected(t, || com::vk::Interop::surface(t.texture,t.width,t.height,requested))?;
+        if requested && !interop.has_ordered_submission() { record_path(false); }
         let request = relay::ArrayRequest {client,image,array:t.array as u64};
         let response = call(relay::PREPARE, unixlib::pack(&request as *const _), 0, 0)?;
         let id = response.args[1];

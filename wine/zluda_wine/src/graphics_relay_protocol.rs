@@ -22,6 +22,7 @@ pub const ORDERED_SUBMIT: u64 = 15;
 pub const ORDERED_RETIRE: u64 = 16;
 pub const ORDERED_QUARANTINE: u64 = 17;
 pub const ORDERED_ADMISSION: u64 = 18;
+pub const ORDERED_PATH: u64 = 19;
 pub const ORDERED_MAX_RESOURCES: usize = 64;
 
 #[derive(Clone, Copy, Default)]

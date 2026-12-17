@@ -284,6 +284,8 @@ struct PreparedExternalBatch {
     uses: ExternalUses,
     measure: bool,
     lock_wait_ns: u64,
+    sequence: u64,
+    service_ns: u128,
 }
 
 impl PreparedExternalBatch {
@@ -309,7 +311,7 @@ impl PreparedExternalBatch {
             info.p_command_buffers = &entry.command;
             info.p_next = std::ptr::from_ref(timeline).cast();
         }
-        Self { batch, _timelines: timelines, submits, uses, measure, lock_wait_ns: 0 }
+        Self { batch, _timelines: timelines, submits, uses, measure, lock_wait_ns: 0, sequence: 0, service_ns: 0 }
     }
 }
 
@@ -329,17 +331,22 @@ pub(super) fn abort_external() {
     if let Some(uses) = EXTERNAL_USES.with_borrow_mut(Option::take) { uses.fail(); }
 }
 
-pub(super) fn seal_external(measure: bool) -> Result<usize, i32> {
+pub(super) fn seal_external(measure: bool) -> Result<(usize, u64), i32> {
     let uses = EXTERNAL_USES.with_borrow_mut(Option::take).ok_or(INVALID)?;
     let Some(batch) = QUEUE_BATCH.with_borrow_mut(Option::take).ok_or(INVALID)? else {
-        return Ok(0);
+        return Ok((0, 0));
     };
-    Ok(Box::into_raw(Box::new(PreparedExternalBatch::new(batch, uses, measure))) as usize)
+    static NEXT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let sequence = if measure { NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed) } else { 0 };
+    let mut prepared = Box::new(PreparedExternalBatch::new(batch, uses, measure));
+    prepared.sequence = sequence;
+    Ok((Box::into_raw(prepared) as usize, sequence))
 }
 
 pub(super) unsafe fn submit_external(pointer: usize, lock_wait_ns: u64) -> i32 {
     let prepared = &mut *(pointer as *mut PreparedExternalBatch);
     prepared.lock_wait_ns = lock_wait_ns;
+    if prepared.measure { prepared.service_ns = realtime_ns(); }
     if !prepared.uses.healthy() {
         return vk::Result::ERROR_DEVICE_LOST.as_raw();
     }
@@ -353,16 +360,23 @@ pub(super) unsafe fn retire_external(pointer: usize, status: i32) {
         record_interop(prepared.batch.interop);
     } else {
         prepared.uses.fail();
-        log_default_failure("ordered.quarantine", 0, 0, status);
+        log_default_event("ordered.quarantine", 0, 0, status);
     }
     if prepared.measure {
-        ordered_metric("ordered.worker", prepared.uses.acquire, prepared.lock_wait_ns, status);
+        ordered_metric("ordered.worker", prepared.uses.acquire, prepared.lock_wait_ns, status,
+            prepared.sequence, prepared.service_ns);
     }
 }
 
-pub(super) fn ordered_metric(stage: &str, acquire: bool, elapsed_ns: u64, status: i32) {
+pub(super) fn ordered_path(active: bool) {
+    log_default_event(if active { "ordered.v1_active" } else { "ordered.stock_fallback" }, 0, 0, 0);
+}
+
+pub(super) fn ordered_metric(stage: &str, acquire: bool, elapsed_ns: u64, status: i32,
+    sequence: u64, service_ns: u128,
+) {
     ordered_log(stage, status, format_args!(
-        "phase={} elapsed_ns={elapsed_ns}", if acquire { "unmap" } else { "map" }));
+        "phase={} elapsed_ns={elapsed_ns} sequence={sequence} service_ns={service_ns}", if acquire { "unmap" } else { "map" }));
 }
 
 fn ordered_log(stage: &str, status: i32, fields: std::fmt::Arguments<'_>) {
@@ -377,8 +391,11 @@ fn ordered_log(stage: &str, status: i32, fields: std::fmt::Arguments<'_>) {
         log.record("ordered.sample_limit", FAILED, format_args!("limit={LIMIT}"));
         return;
     }
-    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    log.record(stage, status, format_args!("realtime_ns={} {fields}", wall.as_nanos()));
+    log.record(stage, status, format_args!("realtime_ns={} {fields}", realtime_ns()));
+}
+
+fn realtime_ns() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
 }
 
 // Recording counters travel with their commands and count only once Vulkan
@@ -456,8 +473,8 @@ fn finish_return(
     signal()
 }
 
-// A blocked diagnostic sink must never delay the next timeline signal.
-fn log_default_failure(stage: &'static str, epoch: u32, token: u32, status: i32) {
+// A blocked diagnostic sink must never delay the queue or the next timeline signal.
+fn log_default_event(stage: &'static str, epoch: u32, token: u32, status: i32) {
     type Notice = (&'static str, u32, u32, i32);
     static NOTICES: OnceLock<Option<mpsc::SyncSender<Notice>>> = OnceLock::new();
     let log = NOTICES.get_or_init(|| {
@@ -527,7 +544,7 @@ impl Worker {
                     }
                     if !marker_matched {
                         if !log.enabled() {
-                            log_default_failure("native.marker_timeout", job.epoch, job.token, FAILED);
+                            log_default_event("native.marker_timeout", job.epoch, job.token, FAILED);
                         }
                         log.record("native.marker_timeout", FAILED, format_args!(
                             "epoch={} token={} read_epoch={epoch} matched={matched} polls={count} begin_ticks={begin} ready_ticks={ready}",
@@ -546,7 +563,7 @@ impl Worker {
                 }
                 if let Some(status) = abandoned {
                     if !log.enabled() {
-                        log_default_failure("native.return_abandoned", job.epoch, job.token, status);
+                        log_default_event("native.return_abandoned", job.epoch, job.token, status);
                     }
                     log.record("native.return_abandoned", status,
                         format_args!("epoch={} token={}", job.epoch, job.token));
@@ -555,7 +572,7 @@ impl Worker {
                     if let Some(polls) = job.polls { unsafe { polls.revoke(); } }
                     shared.failed.store(true, Ordering::Release);
                     if !log.enabled() {
-                        log_default_failure("native.return_signal_failed", job.epoch, job.token, status);
+                        log_default_event("native.return_signal_failed", job.epoch, job.token, status);
                     }
                     log.record("native.return_signal_failed", status,
                         format_args!("epoch={} token={}", job.epoch, job.token));

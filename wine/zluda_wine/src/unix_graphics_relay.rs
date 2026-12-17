@@ -274,15 +274,21 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             return Ok(());
         }
         relay::ORDERED_SEAL => {
-            call.args[4] = super::native_vk::seal_external(a != 0)? as u64;
+            let (payload, sequence) = super::native_vk::seal_external(a != 0)?;
+            call.args[4] = payload as u64;
+            call.args[5] = sequence;
             return Ok(());
         }
         relay::ORDERED_RETIRE => {
             super::native_vk::retire_external(id as usize, a as i32);
             return Ok(());
         }
+        relay::ORDERED_PATH => {
+            super::native_vk::ordered_path(id != 0);
+            return Ok(());
+        }
         relay::ORDERED_ADMISSION => {
-            super::native_vk::ordered_metric("ordered.admission", id != 0, a, b as i32);
+            super::native_vk::ordered_metric("ordered.admission", id != 0, a, b as i32, call.args[4], 0);
             return Ok(());
         }
         _ => (),
