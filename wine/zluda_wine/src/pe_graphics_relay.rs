@@ -21,7 +21,7 @@ unsafe fn call(operation: u64, id: u64, a: u64, b: u64) -> Result<unixlib::Call,
 
 impl Resource {
     pub(super) unsafe fn open(t: &super::Resource) -> Result<Self, CUerror> {
-        asynchronous::drain(false)?;
+        asynchronous::drain(false, false)?;
         let (interop, client, image) = protected(t, || com::vk::Interop::surface(t.texture,t.width,t.height))?;
         let request = relay::ArrayRequest {client,image,array:t.array as u64};
         let response = call(relay::PREPARE, unixlib::pack(&request as *const _), 0, 0)?;
@@ -36,7 +36,7 @@ impl Resource {
     }
 
     pub(super) unsafe fn close(&self) -> Result<bool, CUerror> {
-        asynchronous::drain(true)?;
+        asynchronous::drain(true, false)?;
         call(relay::CLOSE,self.id,0,0).map(|reply| reply.args[2] == 1)
     }
 }
@@ -121,7 +121,7 @@ unsafe fn transfer(resources: &[&super::Resource], stream: CUstream, ptsz: bool,
         if !unmap && !oracle && try_async_map(resources, stream)? { return Ok(()); }
         // An earlier release for another resource may feed this CUDA stream.
         // Drain all accepted releases before any synchronous queue wait.
-        asynchronous::drain(false)?;
+        asynchronous::drain(false, unmap)?;
     }
     let mut groups = std::collections::BTreeMap::<usize, Vec<_>>::new();
     for t in resources {
@@ -134,11 +134,11 @@ unsafe fn transfer(resources: &[&super::Resource], stream: CUstream, ptsz: bool,
     for group in groups.values() {
         let (first, main, _) = group[0];
         let mut ready = Vec::with_capacity(group.len());
-        protected(first, || {
+        let (submitted, lock_wait) = protected(first, || {
             for (_, resource, _) in group {
                 resource.interop.prepare_layout(resource.layout);
             }
-            main.interop.submit_group(|| {
+            let (submitted, lock_wait) = main.interop.observe_submit_group(asynchronous::stats(), || {
                 call(relay::BEGIN_BATCH,0,0,0)?;
                 let staged: CUresult = (|| {
                     for (t, resource, publish) in group {
@@ -153,8 +153,12 @@ unsafe fn transfer(resources: &[&super::Resource], stream: CUstream, ptsz: bool,
                 })();
                 let submitted = call(relay::END_BATCH,0,0,0).map(|_| ());
                 staged.and(submitted)
-            })
-        })?;
+            });
+            (submitted, lock_wait)
+        });
+        asynchronous::sample_duration(
+            if unmap { relay::ASYNC_UNMAP_LOCK } else { relay::ASYNC_MAP_SYNC_LOCK }, lock_wait, 0);
+        submitted?;
         for (t, resource, publish) in ready {
             if !unmap {
                 if oracle { reference(t)?; }

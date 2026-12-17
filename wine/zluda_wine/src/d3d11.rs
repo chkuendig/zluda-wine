@@ -88,21 +88,27 @@ pub mod vk {
     pub struct SubmissionDevice(Owned);
 
     impl SubmissionDevice {
-        pub unsafe fn lock<T>(&self, submit: impl FnOnce() -> T) -> T {
-            with_submission_queue(self.0.0, submit)
+        pub unsafe fn lock<T>(&self, observe: bool, submit: impl FnOnce() -> T)
+            -> (T, Option<std::time::Duration>)
+        {
+            with_submission_queue(self.0.0, observe, submit)
         }
     }
 
-    unsafe fn with_submission_queue<T>(device: usize, submit: impl FnOnce() -> T) -> T {
+    unsafe fn with_submission_queue<T>(device: usize, observe: bool, submit: impl FnOnce() -> T)
+        -> (T, Option<std::time::Duration>)
+    {
         struct Unlock(usize);
         impl Drop for Unlock {
             fn drop(&mut self) {
                 unsafe { invoke!(self.0,8,()->(),); }
             }
         }
+        let start = observe.then(std::time::Instant::now);
         invoke!(device,7,()->(),);
         let _unlock = Unlock(device);
-        submit()
+        let wait = start.map(|since| since.elapsed());
+        (submit(), wait)
     }
 
     pub struct Interop {
@@ -166,8 +172,14 @@ pub mod vk {
         }
 
         pub unsafe fn submit_group<T>(&self, submit: impl FnOnce() -> T) -> T {
+            self.observe_submit_group(false, submit).0
+        }
+
+        pub unsafe fn observe_submit_group<T>(&self, observe: bool, submit: impl FnOnce() -> T)
+            -> (T, Option<std::time::Duration>)
+        {
             self.flush_rendering();
-            with_submission_queue(self.device.0, submit)
+            with_submission_queue(self.device.0, observe, submit)
         }
 
         pub unsafe fn submit<T>(&self, layout: u32, submit: impl FnOnce() -> T) -> T {

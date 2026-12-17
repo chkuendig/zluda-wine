@@ -27,9 +27,12 @@ pub(super) fn stats() -> bool {
 }
 
 pub(super) unsafe fn sample(kind: u64, start: Option<Instant>, backlog: usize) {
-    if let Some(start) = start {
-        let ns = start.elapsed().as_nanos() as u64;
-        let _ = call(relay::ASYNC_SAMPLE, kind, ns, backlog as u64);
+    sample_duration(kind, start.map(|start| start.elapsed()), backlog);
+}
+
+pub(super) unsafe fn sample_duration(kind: u64, elapsed: Option<Duration>, backlog: usize) {
+    if let Some(elapsed) = elapsed {
+        let _ = call(relay::ASYNC_SAMPLE, kind, elapsed.as_nanos() as u64, backlog as u64);
     }
 }
 
@@ -54,10 +57,10 @@ impl Job {
     unsafe fn run(self) {
         let Self { device, mut batch, ticket, queued_at } = self;
         sample(3, queued_at, 0);
-        let result = if ticket.cancelled() {
-            Disposition::Cancelled
+        let (result, lock_wait) = if ticket.cancelled() {
+            (Disposition::Cancelled, None)
         } else {
-            device.lock(|| submit_if_live(&ticket, || {
+            device.lock(queued_at.is_some(), || submit_if_live(&ticket, || {
                 let result = call(relay::ASYNC_SUBMIT, batch.0, 0, 0);
                 if result.is_ok() { batch.0 = 0; }
                 result.is_ok()
@@ -67,6 +70,7 @@ impl Job {
         drop(device);
         // Observing Submitted also proves the stock queue has been unlocked.
         ticket.finish(result);
+        sample_duration(relay::ASYNC_MAP_WORKER_LOCK, lock_wait, 0);
     }
 }
 
@@ -95,10 +99,17 @@ impl Worker {
         Some(Self { sender: Some(sender), thread, pending: Vec::with_capacity(relay::ASYNC_BATCH_LIMIT), failed: false })
     }
 
-    unsafe fn settle(&mut self, deadline: Option<Instant>) -> CUresult {
+    unsafe fn settle(&mut self, deadline: Option<Instant>, wait: &mut Option<Duration>) -> CUresult {
         self.pending.retain(|pending| {
             let result = match deadline {
-                Some(deadline) => Some(pending.ticket.wait(deadline)),
+                Some(deadline) => {
+                    let start = wait.is_some().then(Instant::now);
+                    let result = pending.ticket.wait(deadline);
+                    if let (Some(total), Some(start)) = (wait.as_mut(), start) {
+                        *total += start.elapsed();
+                    }
+                    Some(result)
+                }
                 None => pending.ticket.disposition(),
             };
             match result {
@@ -138,7 +149,7 @@ pub(super) unsafe fn can_admit() -> Result<bool, CUerror> {
     let mut slot = WORKER.lock().map_err(|_| CUerror::UNKNOWN)?;
     if slot.is_none() { *slot = Worker::start(); }
     let Some(worker) = slot.as_mut() else { return Ok(false); };
-    worker.settle(None)?;
+    worker.settle(None, &mut None)?;
     Ok(worker.pending.len() < relay::ASYNC_BATCH_LIMIT)
 }
 
@@ -155,12 +166,15 @@ pub(super) unsafe fn enqueue(device: &Resource, batch: u64, resources: &[u64]) -
     Ok(())
 }
 
-pub(super) unsafe fn drain(stop_worker: bool) -> CUresult {
+pub(super) unsafe fn drain(stop_worker: bool, unmap: bool) -> CUresult {
     if !enabled() { return Ok(()); }
     let mut slot = WORKER.lock().map_err(|_| CUerror::UNKNOWN)?;
     let Some(worker) = slot.as_mut() else { return Ok(()); };
     if os::zluda_wine_worker_allowed() == 0 { return Err(CUerror::NOT_SUPPORTED); }
-    worker.settle(Some(Instant::now() + DISPOSITION_LIMIT))?;
+    let mut waited = (unmap && stats()).then_some(Duration::ZERO);
+    let result = worker.settle(Some(Instant::now() + DISPOSITION_LIMIT), &mut waited);
+    sample_duration(relay::ASYNC_UNMAP_TICKET, waited, 0);
+    result?;
     if stop_worker {
         let Some(Worker { sender, thread, .. }) = slot.take() else { return Ok(()); };
         drop(sender);

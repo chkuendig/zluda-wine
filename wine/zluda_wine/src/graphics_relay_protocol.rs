@@ -26,6 +26,10 @@ pub const ASYNC_SUBMIT: u64 = 16;
 pub const ASYNC_DISCARD: u64 = 17;
 pub const ASYNC_QUARANTINE: u64 = 18;
 pub const ASYNC_SAMPLE: u64 = 19;
+pub const ASYNC_MAP_WORKER_LOCK: u64 = 4;
+pub const ASYNC_MAP_SYNC_LOCK: u64 = 5;
+pub const ASYNC_UNMAP_LOCK: u64 = 6;
+pub const ASYNC_UNMAP_TICKET: u64 = 7;
 pub const ASYNC_BATCH_LIMIT: usize = 4;
 pub const ASYNC_RESOURCE_LIMIT: usize = 64;
 
