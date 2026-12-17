@@ -241,6 +241,41 @@ pub(super) unsafe fn end_batch() -> Answer {
     Ok(())
 }
 
+// The immutable batch holds Vulkan handles borrowed from registrations
+// retained by the PE rendezvous. The worker removes it before queue_submit;
+// it never enters the resource registry or touches the current CUDA context.
+static ASYNC_BATCHES: Mutex<(u64, Vec<(u64, QueueBatch)>)> = Mutex::new((1, Vec::new()));
+
+pub(super) fn abort_batch() {
+    QUEUE_BATCH.with_borrow_mut(|batch| *batch = None);
+}
+
+pub(super) fn seal_batch() -> Result<u64, i32> {
+    let batch = QUEUE_BATCH.with_borrow_mut(Option::take).ok_or(INVALID)?;
+    let Some(batch) = batch else { return Ok(0); };
+    let mut batches = ASYNC_BATCHES.lock().map_err(|_| FAILED)?;
+    if batches.1.len() == crate::graphics_relay_protocol::ASYNC_BATCH_LIMIT {
+        return Err(FAILED);
+    }
+    let id = batches.0;
+    batches.0 = id.checked_add(1).ok_or(FAILED)?;
+    batches.1.push((id, batch));
+    Ok(id)
+}
+
+pub(super) unsafe fn consume_batch(id: u64, submit: bool) -> Answer {
+    let batch = {
+        let mut batches = ASYNC_BATCHES.lock().map_err(|_| FAILED)?;
+        let index = batches.1.iter().position(|(key, _)| *key == id).ok_or(INVALID)?;
+        batches.1.swap_remove(index).1
+    };
+    if submit {
+        submit_counted(batch.interop, || submit_queue(&batch.device, batch.queue, &batch.commands),
+            record_interop)?;
+    }
+    Ok(())
+}
+
 // Recording counters travel with their commands and count only once Vulkan
 // has accepted them.
 fn submit_counted(interop: Interop, submit: impl FnOnce() -> Answer, record: impl FnOnce(Interop)) -> Answer {
@@ -357,7 +392,7 @@ impl Worker {
                             let marker_matched = same_epoch && matched == 1;
                             super::graphics_relay::record_poll(marker_matched, ready.wrapping_sub(begin));
                             poll_receipt = Some((polls.count_only, same_epoch, marker_matched,
-                                epoch, count, begin, ready, matched));
+                                epoch, count, begin, ready, matched, polls.clock_khz));
                             if !same_epoch || matched > 1 { return Err(FAILED); }
                         }
                         shared.completed.store(job.epoch, Ordering::Release);
@@ -377,7 +412,11 @@ impl Worker {
                 );
                 super::graphics_relay::record_return(abandoned.is_none() && result.is_ok());
                 // No diagnostic file I/O can delay a graphics signal.
-                if let Some((count_only, same_epoch, marker_matched, epoch, count, begin, ready, matched)) = poll_receipt {
+                if let Some((count_only, same_epoch, marker_matched, epoch, count, begin, ready, matched, clock_khz)) = poll_receipt {
+                    if clock_khz != 0 {
+                        super::graphics_relay::record_async_poll(
+                            job.epoch, job.token, same_epoch, marker_matched, ready.wrapping_sub(begin), clock_khz);
+                    }
                     if !marker_matched {
                         if !log.enabled() {
                             log_default_failure("native.marker_timeout", job.epoch, job.token, FAILED);
@@ -626,24 +665,60 @@ impl Pair {
         }
     }
 
-    // The PE caller holds the public DXVK submission-queue lock for this call.
-    pub(super) unsafe fn release(&mut self, epoch: u32) -> Result<bool, i32> {
-        if self.lost() { return Ok(false); }
+    fn check_release_epoch(&self, epoch: u32) -> Answer {
         if self.epoch.checked_add(1) != Some(epoch) || self.acquired != self.epoch {
             return Err(INVALID);
         }
+        Ok(())
+    }
+
+    // Admission is a zero-time check. Falling back before recording preserves
+    // stock back-pressure and the seed fence on an unavailable ring slot.
+    pub(super) unsafe fn async_ready(&self, epoch: u32) -> Result<bool, i32> {
+        if self.lost() { return Ok(false); }
+        self.check_release_epoch(epoch)?;
+        let i = Self::slot(epoch);
+        let device = &self.vk.device;
+        if i == 0 && self.seed_submitted && !vk_result(device.get_fence_status(self.seed_fence))? {
+            return Ok(false);
+        }
+        let slot = &self.slots[i];
+        if slot.epoch == 0 { return Ok(true); }
+        if !slot.delivery_submitted { return Err(INVALID); }
+        let worker = self.worker.as_ref().ok_or(FAILED)?;
+        Ok(worker.state.completed.load(Ordering::Acquire) >= slot.epoch
+            && vk_result(device.get_semaphore_counter_value(self.delivered))? >= u64::from(slot.epoch))
+    }
+
+    pub(super) unsafe fn release(&mut self, epoch: u32) -> Result<bool, i32> {
+        self.record_release(epoch, false)
+    }
+
+    pub(super) unsafe fn record_async_release(&mut self, epoch: u32) -> Result<bool, i32> {
+        if !QUEUE_BATCH.with_borrow(Option::is_some) { return Err(INVALID); }
+        self.record_release(epoch, true)
+    }
+
+    // Inline submission requires the DXVK lock. Async preparation only
+    // records private command buffers into the caller's unsubmitted batch.
+    unsafe fn record_release(&mut self, epoch: u32, asynchronous: bool) -> Result<bool, i32> {
+        if self.lost() { return Ok(false); }
+        self.check_release_epoch(epoch)?;
         let device = &self.vk.device;
         let i = Self::slot(epoch);
+        if asynchronous && !self.async_ready(epoch)? {
+            if self.lost() { return Ok(false); }
+            return Err(FAILED);
+        }
         if i == 0 && self.seed_submitted {
-            // A registration seed may have timed out without cancelling
-            // its submitted command. Slot zero cannot reset it while live.
-            if !vk_result(device.get_fence_status(self.seed_fence))? {
+            // A timed-out registration seed still owns slot zero.
+            if !asynchronous && !vk_result(device.get_fence_status(self.seed_fence))? {
                 vk_result(device.wait_for_fences(&[self.seed_fence], true, RING_WAIT_NS))?;
             }
             self.seed_submitted = false;
         }
         let slot = &self.slots[i];
-        if slot.epoch != 0 {
+        if slot.epoch != 0 && !asynchronous {
             if !slot.delivery_submitted { return Err(INVALID); }
             let value = u64::from(slot.epoch);
             if vk_result(device.get_semaphore_counter_value(self.delivered))? < value {
@@ -655,8 +730,7 @@ impl Pair {
                     return Err(status.as_raw());
                 }
             }
-            // A synthetic abandon signal can release the fence without
-            // finishing HIP. Never reuse that epoch's input storage.
+            // A synthetic abandon signal cannot prove HIP finished.
             let worker = self.worker.as_ref().ok_or(FAILED)?;
             if self.lost() || worker.state.completed.load(Ordering::Acquire) < slot.epoch {
                 return Ok(false);
@@ -818,6 +892,48 @@ mod tests {
         assert!(recorded.borrow().is_empty());
         assert_eq!(submit_counted(staged, || Ok(()), record), Ok(()));
         assert_eq!(*recorded.borrow(), [staged]);
+    }
+
+    #[test]
+    fn sealed_release_batches_are_bounded_and_consumed_once() {
+        let mut ids = Vec::new();
+        for _ in 0..=crate::graphics_relay_protocol::ASYNC_BATCH_LIMIT {
+            begin_batch().unwrap();
+            // Vulkan is never called in this fixture. It exercises the real
+            // TLS-to-worker handover with several independent sealed batches.
+            let device = unsafe { Device::load_with(|_| std::ptr::null(), vk::Device::null()) };
+            QUEUE_BATCH.with_borrow_mut(|batch| {
+                *batch = Some(Some(QueueBatch {
+                    device, queue: vk::Queue::null(), commands: Vec::new(), interop: Interop::default(),
+                }));
+            });
+            let result = seal_batch();
+            if ids.len() == crate::graphics_relay_protocol::ASYNC_BATCH_LIMIT {
+                assert_eq!(result, Err(FAILED));
+            } else {
+                let id = result.unwrap();
+                assert!(!ids.contains(&id));
+                ids.push(id);
+            }
+        }
+        for id in ids {
+            std::thread::spawn(move || unsafe {
+                consume_batch(id, false).unwrap();
+                assert_eq!(consume_batch(id, false), Err(INVALID));
+            }).join().unwrap();
+        }
+        begin_batch().unwrap();
+        assert_eq!(seal_batch().unwrap(), 0);
+        begin_batch().unwrap();
+        abort_batch();
+        assert_eq!(seal_batch(), Err(INVALID));
+    }
+
+    #[test]
+    fn ring_wrap_revisits_seed_slot_after_the_other_slots() {
+        assert_eq!((1..=RING as u32).map(Pair::slot).collect::<Vec<_>>(),
+            (1..RING).chain([0]).collect::<Vec<_>>());
+        assert_eq!(Pair::slot(RING as u32 + 1), Pair::slot(1));
     }
 
     #[test]

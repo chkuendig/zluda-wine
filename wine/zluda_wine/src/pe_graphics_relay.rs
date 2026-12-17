@@ -3,6 +3,8 @@
 use super::*;
 use crate::{graphics_relay_protocol as relay, pe_wrappers::submit};
 pub(super) use crate::wow64_protocol::graphics_oracle as oracle;
+#[path = "pe_async_release.rs"]
+mod asynchronous;
 
 pub(super) struct Resource {
     interop: com::vk::Interop,
@@ -19,6 +21,7 @@ unsafe fn call(operation: u64, id: u64, a: u64, b: u64) -> Result<unixlib::Call,
 
 impl Resource {
     pub(super) unsafe fn open(t: &super::Resource) -> Result<Self, CUerror> {
+        asynchronous::drain(false)?;
         let (interop, client, image) = protected(t, || com::vk::Interop::surface(t.texture,t.width,t.height))?;
         let request = relay::ArrayRequest {client,image,array:t.array as u64};
         let response = call(relay::PREPARE, unixlib::pack(&request as *const _), 0, 0)?;
@@ -33,6 +36,7 @@ impl Resource {
     }
 
     pub(super) unsafe fn close(&self) -> Result<bool, CUerror> {
+        asynchronous::drain(true)?;
         call(relay::CLOSE,self.id,0,0).map(|reply| reply.args[2] == 1)
     }
 }
@@ -55,12 +59,70 @@ unsafe fn reference(t: &super::Resource) -> CUresult {
 
 pub(super) unsafe fn transfer_batch(resources: &[&super::Resource], stream: CUstream, ptsz: bool,
     unmap: bool) -> CUresult {
+    let start = asynchronous::stats().then(std::time::Instant::now);
+    let result = transfer(resources, stream, ptsz, unmap);
+    asynchronous::sample(u64::from(unmap), start, 0);
+    result
+}
+
+unsafe fn try_async_map(resources: &[&super::Resource], stream: u64) -> Result<bool, CUerror> {
+    if resources.is_empty() || resources.len() > relay::ASYNC_RESOURCE_LIMIT { return Ok(false); }
+    let first = resources[0].shared.as_ref().ok_or(CUerror::INVALID_HANDLE)?;
+    let key = first.interop.device_key();
+    let mut ids = Vec::with_capacity(resources.len());
+    for texture in resources {
+        let resource = texture.shared.as_ref().ok_or(CUerror::INVALID_HANDLE)?;
+        if resource.interop.device_key() != key ||
+            call(relay::ASYNC_CHECK, resource.id, 0, 0)?.args[2] == 0 {
+            return Ok(false);
+        }
+        ids.push(resource.id);
+    }
+    if !asynchronous::can_admit()? { return Ok(false); }
+
+    protected(resources[0], || {
+        for texture in resources {
+            let resource = texture.shared.as_ref().unwrap();
+            resource.interop.prepare_layout(resource.layout);
+        }
+        first.interop.flush_rendering();
+    });
+    call(relay::BEGIN_BATCH, 0, 0, 0)?;
+    let result = (|| {
+        let mut ready = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            if call(relay::ASYNC_RECORD, id, stream, 0)?.args[2] != 0 {
+                ready.push(id);
+            }
+        }
+        let batch = call(relay::ASYNC_SEAL, 0, 0, 0)?.args[1];
+        if batch != 0 {
+            asynchronous::enqueue(first, batch, &ready)?;
+        }
+        for id in ready { call(relay::UPLOAD, id, stream, 0)?; }
+        Ok(true)
+    })();
+    if result.is_err() {
+        let _ = call(relay::ASYNC_ABORT, 0, 0, 0);
+        asynchronous::quarantine(&ids);
+    }
+    result
+}
+
+unsafe fn transfer(resources: &[&super::Resource], stream: CUstream, ptsz: bool,
+    unmap: bool) -> CUresult {
     let stream = match unixlib::pack(stream) {
         0 if ptsz => 2,
         0 | 1 => 0,
         stream => stream,
     };
     let oracle = oracle();
+    if asynchronous::enabled() {
+        if !unmap && !oracle && try_async_map(resources, stream)? { return Ok(()); }
+        // An earlier release for another resource may feed this CUDA stream.
+        // Drain all accepted releases before any synchronous queue wait.
+        asynchronous::drain(false)?;
+    }
     let mut groups = std::collections::BTreeMap::<usize, Vec<_>>::new();
     for t in resources {
         let resource = t.shared.as_ref().ok_or(CUerror::INVALID_HANDLE)?;

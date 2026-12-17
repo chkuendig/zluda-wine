@@ -85,6 +85,26 @@ pub mod vk {
         }
     }
 
+    pub struct SubmissionDevice(Owned);
+
+    impl SubmissionDevice {
+        pub unsafe fn lock<T>(&self, submit: impl FnOnce() -> T) -> T {
+            with_submission_queue(self.0.0, submit)
+        }
+    }
+
+    unsafe fn with_submission_queue<T>(device: usize, submit: impl FnOnce() -> T) -> T {
+        struct Unlock(usize);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                unsafe { invoke!(self.0,8,()->(),); }
+            }
+        }
+        invoke!(device,7,()->(),);
+        let _unlock = Unlock(device);
+        submit()
+    }
+
     pub struct Interop {
         device: Owned,
         surface: Owned,
@@ -135,13 +155,19 @@ pub mod vk {
             invoke!(self.device.0,5,(usize,*const u32,u32,u32)->(),self.surface.0,color.as_ptr(),hint,layout);
         }
 
-        pub unsafe fn submit_group<T>(&self, submit: impl FnOnce() -> T) -> T {
+        pub unsafe fn flush_rendering(&self) {
+            invoke!(self.device.0,6,()->(),);
+        }
+
+        pub unsafe fn submission_device(&self) -> SubmissionDevice {
             let device = self.device.0;
-            invoke!(device,6,()->(),);
-            invoke!(device,7,()->(),);
-            let result = submit();
-            invoke!(device,8,()->(),);
-            result
+            invoke!(device,1,()->u32,);
+            SubmissionDevice(Owned(device))
+        }
+
+        pub unsafe fn submit_group<T>(&self, submit: impl FnOnce() -> T) -> T {
+            self.flush_rendering();
+            with_submission_queue(self.device.0, submit)
         }
 
         pub unsafe fn submit<T>(&self, layout: u32, submit: impl FnOnce() -> T) -> T {

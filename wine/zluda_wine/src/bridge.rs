@@ -49,6 +49,7 @@ mod integrity_algorithm { include!(concat!(env!("OUT_DIR"), "/integrity_algorith
 #[cfg(target_os = "linux")] mod unix_thunks;
 #[cfg(target_os = "linux")] mod unix_wrappers;
 #[cfg(target_arch = "x86_64")] mod graphics_relay_protocol;
+#[cfg(all(target_arch = "x86_64", any(windows, test)))] mod async_release;
 #[cfg(target_os = "linux")] mod unix_stats;
 mod wow64_protocol;
 mod wow64_trace;

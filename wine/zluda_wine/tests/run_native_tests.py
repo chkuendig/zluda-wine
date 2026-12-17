@@ -22,3 +22,7 @@ with tempfile.TemporaryDirectory(prefix='zluda-native-tests-') as tmp:
     binary=out/'scope-tests'
     subprocess.run(['rustup','run','1.99.0','rustc','--edition=2021','--test',str(harness),'-l','dl','-o',str(binary)],env=dict(os.environ,OUT_DIR=str(out)),check=True)
     subprocess.run([str(binary),'--test-threads=1'],check=True)
+    payload=out/'async-payload-test'
+    subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror',
+                    str(crate/'tests/async_release_payload.cpp'),'-o',str(payload)],check=True)
+    subprocess.run([str(payload)],check=True)

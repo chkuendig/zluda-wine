@@ -16,6 +16,19 @@ pub const SEED: u64 = 9;
 pub const BEGIN_BATCH: u64 = 10;
 pub const END_BATCH: u64 = 11;
 
+// Private diagnostic operations. Only SUBMIT and DISCARD run on the PE
+// release worker. They operate on a sealed Vulkan batch, with no CUDA context.
+pub const ASYNC_CHECK: u64 = 12;
+pub const ASYNC_RECORD: u64 = 13;
+pub const ASYNC_SEAL: u64 = 14;
+pub const ASYNC_ABORT: u64 = 15;
+pub const ASYNC_SUBMIT: u64 = 16;
+pub const ASYNC_DISCARD: u64 = 17;
+pub const ASYNC_QUARANTINE: u64 = 18;
+pub const ASYNC_SAMPLE: u64 = 19;
+pub const ASYNC_BATCH_LIMIT: usize = 4;
+pub const ASYNC_RESOURCE_LIMIT: usize = 64;
+
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct ArrayRequest {

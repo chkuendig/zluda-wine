@@ -33,6 +33,7 @@ struct Resource {
     stream: Option<Stream>,
     previous_stream: Option<Stream>,
     suspended: bool,
+    async_quarantined: bool,
     seed_available: bool,
     oracle: bool,
     log: ImportLog,
@@ -130,7 +131,7 @@ impl Resource {
         hip.verify_device(pci, Some(&log))?;
         let mut resource = Self { pair, hip, gate:None, input:(0,0), output:(0,0), context,
             scratch:0, array:request.array, width:image.width, height:image.height, epoch:0, stream:None,
-            previous_stream:None, suspended: false, seed_available: false,
+            previous_stream:None, suspended: false, async_quarantined: false, seed_available: false,
             oracle:graphics_oracle(), log };
         let result = (|| {
             native("cuMemAlloc_v2", &[mutable(&mut resource.scratch), bytes as u64])?;
@@ -214,7 +215,11 @@ impl Resource {
         let mut device = -1i32;
         native("cuCtxGetDevice", &[mutable(&mut device)])?;
         ReturnEvent::record(token, device, stream as usize)?;
-        self.pair.post(self.epoch, token, gate.poll_record(self.epoch, true))?;
+        let polls = gate.poll_record(self.epoch, true).map(|mut polls| {
+            if async_stats_enabled() { polls.clock_khz = gate.clock_khz(); }
+            polls
+        });
+        self.pair.post(self.epoch, token, polls)?;
         if self.oracle { self.pair.check(self.epoch, token)?; }
         self.previous_stream = Some(current);
         self.stream = None;
@@ -247,11 +252,47 @@ impl Resource {
     }
 }
 
+fn async_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ZLUDA_WINE_B1_STATS").as_deref() == Ok("1"))
+}
+
+fn async_sample(stage: &str, fields: std::fmt::Arguments<'_>) {
+    static LOG: std::sync::OnceLock<ImportLog> = std::sync::OnceLock::new();
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    if !async_stats_enabled() { return; }
+    let log = LOG.get_or_init(ImportLog::open);
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed);
+    if sample >= 100_000 {
+        if sample == 100_000 { log.record("b1.sample_limit", FAILED, format_args!("limit={sample}")); }
+        return;
+    }
+    if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
+        log.record(stage, 0, format_args!("realtime_ns={} {fields}", now.as_nanos()));
+    }
+}
+
+pub(super) fn record_async_poll(epoch: u32, token: u32, valid: bool, matched: bool, ticks: u64, clock_khz: u64) {
+    async_sample("b1.poll", format_args!("epoch={epoch} token={token} valid={} matched={} ticks={ticks} clock_khz={clock_khz}",
+        u8::from(valid), u8::from(matched)));
+}
+
 unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     let [operation, id, a, b, ..] = call.args;
     match operation {
         relay::BEGIN_BATCH => return super::native_vk::begin_batch(),
         relay::END_BATCH => return super::native_vk::end_batch(),
+        relay::ASYNC_SEAL => {
+            call.args[1] = super::native_vk::seal_batch()?;
+            return Ok(());
+        }
+        relay::ASYNC_ABORT => { super::native_vk::abort_batch(); return Ok(()); }
+        relay::ASYNC_SUBMIT | relay::ASYNC_DISCARD =>
+            return super::native_vk::consume_batch(id, operation == relay::ASYNC_SUBMIT),
+        relay::ASYNC_SAMPLE => {
+            async_sample("b1.host", format_args!("kind={id} elapsed_ns={a} backlog={b}"));
+            return Ok(());
+        }
         _ => (),
     }
     if operation == relay::REGISTER_REFUSED {
@@ -273,7 +314,18 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
         return Ok(());
     }
     let resource = resources.get_mut(&id).ok_or(INVALID_HANDLE)?;
+    if operation == relay::ASYNC_QUARANTINE {
+        if let Some(polls) = resource.gate.as_ref().and_then(|gate| gate.poll_record(resource.epoch, true)) {
+            polls.revoke();
+        }
+        resource.pair.quarantine();
+        // Retain the registration (including its COM and context ownership)
+        // until process exit. No fabricated release or acquire signal.
+        resource.async_quarantined = true;
+        return Ok(());
+    }
     if current_context()? != resource.context { return Err(INVALID_CONTEXT); }
+    if resource.async_quarantined { return Err(FAILED); }
     let result = match operation {
         relay::SEED => {
             resource.seed_available = resource.pair.seed_input()?;
@@ -283,7 +335,12 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             }
             Ok(())
         }
-        relay::RELEASE => {
+        relay::ASYNC_CHECK => {
+            let epoch = resource.epoch.checked_add(1).ok_or(FAILED)?;
+            call.args[2] = u64::from(!resource.suspended && !resource.oracle && resource.pair.async_ready(epoch)?);
+            Ok(())
+        }
+        relay::RELEASE | relay::ASYNC_RECORD => {
             if resource.pair.lost() || stream_is_capturing(a as usize)? { resource.suspended = true; }
             if resource.suspended {
                 call.args[2] = 0;
@@ -294,7 +351,12 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             order_stream_change(resource.previous_stream, (a, std::thread::current().id()),
                 || native("cuCtxSynchronize", &[]))?;
             let epoch = resource.epoch.checked_add(1).ok_or(FAILED)?;
-            if resource.pair.release(epoch)? {
+            let released = if operation == relay::ASYNC_RECORD {
+                resource.pair.record_async_release(epoch)?
+            } else {
+                resource.pair.release(epoch)?
+            };
+            if released {
                 resource.epoch = epoch;
                 call.args[2] = u64::from(epoch);
             } else {
