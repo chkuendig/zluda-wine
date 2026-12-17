@@ -21,7 +21,11 @@ pub unsafe extern "system" fn DllMain(module:*mut c_void,reason:u32,_reserved:*m
 pub unsafe fn direct(call:&mut Call)->i32 {os::zluda_wine_call((call as *mut Call).cast())}
 pub unsafe fn submit(call:&mut Call)->CUresult {
     if !ATTACHED.load(Ordering::Acquire) {return Err(CUerror::NOT_INITIALIZED);}
-    if !*HELLO.get_or_init(||{let mut c=Call::new(0);direct(&mut c)==0 && c.result==0}) {return Err(CUerror::NOT_INITIALIZED);}
+    if !*HELLO.get_or_init(|| {
+        crate::joint_trace::initialize();
+        let mut c = Call::new(0);
+        direct(&mut c) == 0 && c.result == 0
+    }) {return Err(CUerror::NOT_INITIALIZED);}
     let status=if call.function>crate::context_protocol::INITIALIZE || matches!(call.function,2|3|4|10|11) {crate::pe_callbacks::route(call)}else {direct(call)};
     if status!=0 {return Err(CUerror::NOT_INITIALIZED);} unixlib::result(call.result)
 }

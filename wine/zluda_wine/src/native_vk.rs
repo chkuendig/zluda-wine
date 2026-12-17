@@ -376,6 +376,11 @@ impl Worker {
                     },
                 );
                 super::graphics_relay::record_return(abandoned.is_none() && result.is_ok());
+                let trace_when = crate::joint_trace::now();
+                let marker = poll_receipt.map_or(0, |(_, same_epoch, matched, ..)| {
+                    if matched { 1 } else if same_epoch { 2 } else { 3 }
+                });
+                crate::joint_trace::emit(42, job.token.into(), trace_when, trace_when, job.epoch.into(), marker);
                 // No diagnostic file I/O can delay a graphics signal.
                 if let Some((count_only, same_epoch, marker_matched, epoch, count, begin, ready, matched)) = poll_receipt {
                     if !marker_matched {

@@ -184,7 +184,9 @@ pub(crate) unsafe extern "C" fn dispatch(pointer: *mut c_void) -> i32 {
     }
     let call = &mut *pointer.cast::<Call>();
     if !call.valid() { return 0xc000000du32 as i32; }
+    let _joint_issuer = crate::joint_write_audit::before(call);
     let result = if call.function == 0 {
+        crate::joint_trace::initialize();
         call.result = 0; // Handshake never loads CUDA/HIP.
         Ok(())
     } else if call.function == unixlib::HAS_SYMBOL {

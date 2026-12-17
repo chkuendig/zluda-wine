@@ -137,10 +137,19 @@ pub mod vk {
 
         pub unsafe fn submit_group<T>(&self, submit: impl FnOnce() -> T) -> T {
             let device = self.device.0;
+            use crate::joint_trace as trace;
+            let flush = trace::now();
             invoke!(device,6,()->(),);
+            let lock = trace::now();
             invoke!(device,7,()->(),);
+            let acquired = trace::now();
             let result = submit();
+            let release = trace::now();
             invoke!(device,8,()->(),);
+            let done = trace::now();
+            trace::emit(32, device as u64, flush, lock, 0, 0);
+            trace::emit(33, device as u64, lock, acquired, 0, 0);
+            trace::emit(34, device as u64, acquired, done, release, 0);
             result
         }
 

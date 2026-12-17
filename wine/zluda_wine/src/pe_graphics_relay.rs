@@ -13,7 +13,10 @@ pub(super) struct Resource {
 unsafe fn call(operation: u64, id: u64, a: u64, b: u64) -> Result<unixlib::Call, CUerror> {
     let mut call = unixlib::Call::new(relay::CALL);
     call.args[..4].copy_from_slice(&[operation,id,a,b]);
-    submit(&mut call)?;
+    let begin = crate::joint_trace::now();
+    let result = submit(&mut call);
+    crate::joint_trace::emit(35, id, begin, crate::joint_trace::now(), operation, 0);
+    result?;
     Ok(call)
 }
 
@@ -65,7 +68,16 @@ pub(super) unsafe fn transfer_batch(resources: &[&super::Resource], stream: CUst
     for t in resources {
         let resource = t.shared.as_ref().ok_or(CUerror::INVALID_HANDLE)?;
         let publish = u64::from(t.flags != 1);
-        if unmap && call(relay::RETURN,resource.id,stream,publish)?.args[4] == 0 { continue; }
+        if unmap {
+            let mut request = unixlib::Call::new(relay::CALL);
+            request.args[..4].copy_from_slice(&[relay::RETURN, resource.id, stream, publish]);
+            if crate::joint_trace::enabled() { request.args[5] = u64::from(t.flags); }
+            let begin = crate::joint_trace::now();
+            let result = submit(&mut request);
+            crate::joint_trace::emit(35, resource.id, begin, crate::joint_trace::now(), relay::RETURN, 0);
+            result?;
+            if request.args[4] == 0 { continue; }
+        }
         if !unmap && oracle { snapshot(t,true); }
         groups.entry(resource.interop.device_key()).or_default().push((*t, resource, publish));
     }

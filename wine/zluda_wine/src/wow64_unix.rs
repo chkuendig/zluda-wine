@@ -332,6 +332,7 @@ unsafe extern "C" fn dispatch32(pointer: *mut c_void) -> i32 {
     let call = &mut *pointer.cast::<Call32>();
     if !call.valid() { return BAD; }
     if call.opcode == HELLO { call.result = 0; return 0; } // No backend or HIP load.
+    let _joint_issuer = crate::joint_write_audit::wow64(call.opcode);
     // The retired operation is a tombstone, never a UUID or native request.
     if matches!(call.opcode, C32_RESERVED_59 | C32_RESERVED_67 | C32_RESERVED_71 | C32_RESERVED_74) {
         call.result = UNSUPPORTED;

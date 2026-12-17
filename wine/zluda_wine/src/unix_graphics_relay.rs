@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Native CUDA array adapters for the shared Vulkan flag and return timeline.
 use super::{graphics_memory::{stream_is_capturing, Hip, ImportLog, ReturnEvent}, graphics_gate::Gate, native_vk::Pair, *};
-use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_relay_protocol as relay};
+use crate::{cuda::{CUDA_MEMCPY2D, CUmemorytype, CUerror}, graphics_relay_protocol as relay,
+    joint_trace as trace, joint_write_audit as audit};
 use std::{
     collections::BTreeMap, os::fd::AsRawFd, sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -35,6 +36,7 @@ struct Resource {
     suspended: bool,
     seed_available: bool,
     oracle: bool,
+    joint_map: Option<audit::Snapshot>,
     log: ImportLog,
 }
 
@@ -131,7 +133,7 @@ impl Resource {
         let mut resource = Self { pair, hip, gate:None, input:(0,0), output:(0,0), context,
             scratch:0, array:request.array, width:image.width, height:image.height, epoch:0, stream:None,
             previous_stream:None, suspended: false, seed_available: false,
-            oracle:graphics_oracle(), log };
+            oracle:graphics_oracle(), joint_map: None, log };
         let result = (|| {
             native("cuMemAlloc_v2", &[mutable(&mut resource.scratch), bytes as u64])?;
             resource.input = hip.import_external(input.as_raw_fd(), input_size, "payload", &resource.log)?;
@@ -273,8 +275,8 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
         return Ok(());
     }
     let resource = resources.get_mut(&id).ok_or(INVALID_HANDLE)?;
-    if current_context()? != resource.context { return Err(INVALID_CONTEXT); }
-    let result = match operation {
+    let entered = trace::now();
+    let result = if current_context()? != resource.context { Err(INVALID_CONTEXT) } else { match operation {
         relay::SEED => {
             resource.seed_available = resource.pair.seed_input()?;
             if !resource.seed_available {
@@ -284,6 +286,7 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             Ok(())
         }
         relay::RELEASE => {
+            resource.joint_map = audit::snapshot();
             if resource.pair.lost() || stream_is_capturing(a as usize)? { resource.suspended = true; }
             if resource.suspended {
                 call.args[2] = 0;
@@ -303,13 +306,34 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             }
             Ok(())
         }
-        relay::RETURN if resource.suspended || resource.pair.lost() => {
-            call.args[4] = 0;
+        relay::UPLOAD | relay::ACQUIRE if resource.pair.lost() => {
+            if operation == relay::UPLOAD { resource.joint_map = None; }
             Ok(())
         }
-        relay::UPLOAD | relay::ACQUIRE if resource.pair.lost() => Ok(()),
-        relay::UPLOAD => resource.upload(a, b),
-        relay::RETURN => resource.return_epoch(a, b != 0).map(|token| call.args[4] = u64::from(token)),
+        relay::UPLOAD => {
+            let result = resource.upload(a, b);
+            if result.is_err() { resource.joint_map = None; }
+            result
+        }
+        relay::RETURN => {
+            let decision = audit::snapshot();
+            let same_owner = resource.stream == Some((a, std::thread::current().id()));
+            let result = if resource.suspended || resource.pair.lost() {
+                Ok(0)
+            } else {
+                resource.return_epoch(a, b != 0)
+            };
+            let token = result.as_ref().copied().unwrap_or(0);
+            if entered != 0 {
+                let mut flags = audit::verdict(resource.joint_map.take(), decision, audit::snapshot(), same_owner);
+                if b != 0 { flags |= audit::PUBLISH; }
+                if call.args[5] == 2 { flags |= audit::WRITE_DISCARD; }
+                if token == 0 { flags |= audit::LOST_OR_FAILED; }
+                trace::emit(41, id, entered, trace::now(), (u64::from(resource.epoch) << 32) | u64::from(token),
+                    (flags << 48) | resource.bytes() as u64);
+            }
+            result.map(|token| call.args[4] = u64::from(token))
+        }
         relay::ACQUIRE => resource.pair.acquire(resource.epoch, a != 0),
         relay::COMPARE_OUTPUT => resource.compare(a),
         relay::CLOSE => {
@@ -322,7 +346,8 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             }
         }
         _ => Err(INVALID),
-    };
+    }};
+    trace::emit(40, id, entered, trace::now(), operation, u64::from(resource.epoch));
     if resource.oracle || result.is_err() {
         resource.log.record("array.operation", result.as_ref().err().copied().unwrap_or(0), format_args!(
             "resource={id} operation={operation} epoch={} publish={} verified_bytes={} token={}",
