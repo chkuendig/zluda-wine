@@ -276,7 +276,8 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     }
     let resource = resources.get_mut(&id).ok_or(INVALID_HANDLE)?;
     let entered = trace::now();
-    let result = if current_context()? != resource.context { Err(INVALID_CONTEXT) } else { match operation {
+    if current_context()? != resource.context { return Err(INVALID_CONTEXT); }
+    let result = match operation {
         relay::SEED => {
             resource.seed_available = resource.pair.seed_input()?;
             if !resource.seed_available {
@@ -346,7 +347,7 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             }
         }
         _ => Err(INVALID),
-    }};
+    };
     trace::emit(40, id, entered, trace::now(), operation, u64::from(resource.epoch));
     if resource.oracle || result.is_err() {
         resource.log.record("array.operation", result.as_ref().err().copied().unwrap_or(0), format_args!(

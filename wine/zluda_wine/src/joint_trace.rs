@@ -24,7 +24,7 @@ struct Header {
     claimed: AtomicU64,
     dropped: AtomicU64,
     origin: u64,
-    reserved: u64,
+    capture: AtomicU64,
 }
 
 #[repr(C)]
@@ -45,6 +45,7 @@ const _: () = {
 };
 const CAPACITY: u64 = ((REGION_BYTES - size_of::<Header>()) / size_of::<Record>()) as u64;
 static OUTPUT: AtomicPtr<Header> = AtomicPtr::new(std::ptr::null_mut());
+static CONTROL: AtomicPtr<Header> = AtomicPtr::new(std::ptr::null_mut());
 
 pub fn initialize() {
     static START: Once = Once::new();
@@ -62,8 +63,9 @@ pub fn initialize() {
         if !stat.is_file() || stat.len() != TRACE_BYTES { return; }
         let freq = frequency();
         if freq == 0 { return; }
-        let header = unsafe { map(&file).cast::<Header>() };
-        if header.is_null() { return; }
+        let header = unsafe { map(&file, REGION).cast::<Header>() };
+        let control = if REGION == 0 { header } else { unsafe { map(&file, 0).cast::<Header>() } };
+        if header.is_null() || control.is_null() { return; }
         unsafe {
             let magic = &*std::ptr::addr_of!((*header).magic);
             if magic.compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Relaxed).is_err() {
@@ -75,6 +77,7 @@ pub fn initialize() {
             std::ptr::addr_of_mut!((*header).origin).write(clock());
             magic.store(MAGIC, Ordering::Release);
         }
+        CONTROL.store(control, Ordering::Release);
         OUTPUT.store(header, Ordering::Release);
     });
 }
@@ -84,7 +87,12 @@ pub fn enabled() -> bool {
 }
 
 pub fn now() -> u64 {
-    if enabled() { clock() } else { 0 }
+    let control = CONTROL.load(Ordering::Acquire);
+    if !control.is_null() && unsafe { (*control).capture.load(Ordering::Relaxed) } == 1 {
+        clock()
+    } else {
+        0
+    }
 }
 
 pub fn emit(kind: u64, object: u64, begin: u64, end: u64, arg0: u64, arg1: u64) {
@@ -120,19 +128,19 @@ fn configure(options: &mut OpenOptions) {
 }
 
 #[cfg(unix)]
-unsafe fn map(file: &File) -> *mut c_void {
+unsafe fn map(file: &File, region: u64) -> *mut c_void {
     use std::os::fd::AsRawFd;
     let address = mmap(std::ptr::null_mut(), REGION_BYTES, 3, 1,
-        file.as_raw_fd(), (REGION * REGION_BYTES as u64) as i64);
+        file.as_raw_fd(), (region * REGION_BYTES as u64) as i64);
     if address as usize == usize::MAX { std::ptr::null_mut() } else { address }
 }
 #[cfg(windows)]
-unsafe fn map(file: &File) -> *mut c_void {
+unsafe fn map(file: &File, region: u64) -> *mut c_void {
     use std::os::windows::io::AsRawHandle;
     let handle = CreateFileMappingW(file.as_raw_handle(), std::ptr::null_mut(),
         4, 0, 0, std::ptr::null());
     if handle.is_null() { return std::ptr::null_mut(); }
-    let address = MapViewOfFile(handle, 2, 0, (REGION * REGION_BYTES as u64) as u32, REGION_BYTES);
+    let address = MapViewOfFile(handle, 2, 0, (region * REGION_BYTES as u64) as u32, REGION_BYTES);
     CloseHandle(handle);
     address
 }

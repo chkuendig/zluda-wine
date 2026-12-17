@@ -93,7 +93,8 @@ pub(super) fn verdict(
     let mut flags = 0;
     if !same_owner || !map.quiet || !decision.quiet || !after.quiet { flags |= AMBIGUOUS; }
     if map.sequence != decision.sequence || decision.sequence != after.sequence { flags |= WRITE_ISSUED; }
-    if map.unproven | decision.unproven | after.unproven != 0 { flags |= COVERAGE_VETO; }
+    let unproven = map.unproven | decision.unproven | after.unproven;
+    if unproven != 0 { flags |= COVERAGE_VETO | (unproven << 6); }
     flags
 }
 
@@ -110,7 +111,7 @@ mod tests {
         assert_eq!(verdict(clean, clean, clean, true), 0);
         assert_eq!(verdict(clean, clean, write, true), WRITE_ISSUED);
         assert_eq!(verdict(clean, busy, clean, true), AMBIGUOUS);
-        assert_eq!(verdict(clean, unproven, clean, true), COVERAGE_VETO);
+        assert_eq!(verdict(clean, unproven, clean, true), COVERAGE_VETO | (UNKNOWN_CALL << 6));
         assert_eq!(verdict(clean, clean, clean, false), AMBIGUOUS);
         assert_eq!(verdict(None, clean, clean, true), AMBIGUOUS);
     }
