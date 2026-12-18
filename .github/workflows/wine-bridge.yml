@@ -42,6 +42,8 @@ jobs:
             zluda/src
       - name: Install the Rust toolchain
         run: rustup toolchain install 1.99.0 --profile minimal
+      - name: Execute shipped ordered cap-pressure branch
+        run: python3 -B wine/zluda_wine/tests/ordered_cap_fixture.py
       - name: Run Python unit tests
         run: |
           for name in wine_sdk pe_artifact backend_source; do
