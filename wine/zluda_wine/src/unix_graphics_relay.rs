@@ -225,9 +225,31 @@ impl Resource {
         Ok(token)
     }
 
-    unsafe fn close(&mut self) -> Answer {
-        if self.epoch != 0 { native("cuCtxSynchronize", &[])?; }
-        self.pair.drain()?;
+    unsafe fn suspend_external(&mut self, stage: &'static str, status: i32) {
+        let polls = self.gate.as_ref().and_then(|gate| gate.poll_record(self.epoch, true));
+        self.pair.fail_external(polls);
+        self.suspended = true;
+        super::native_vk::ordered_failure(stage, self.epoch, status);
+    }
+
+    unsafe fn close(&mut self) -> Result<bool, i32> {
+        // The FIFO bound measures Vulkan/retirement time after ordering HIP.
+        let finish = finish_ordered_resource(
+            || if self.epoch != 0 { native("cuCtxSynchronize", &[]) } else { Ok(()) },
+            || self.pair.drain_external(),
+        );
+        if let Err(status) = finish {
+            if !self.pair.used_external() { return Err(status); }
+            self.log.record("ordered.close_quarantine", status, format_args!("epoch={}", self.epoch));
+            self.suspend_external("ordered.close_quarantine", status);
+            return Ok(true);
+        }
+        if let Err(status) = self.pair.drain() {
+            if !self.pair.used_external() { return Err(status); }
+            self.log.record("ordered.close_quarantine", status, format_args!("epoch={}", self.epoch));
+            self.suspend_external("ordered.close_quarantine", status);
+            return Ok(true);
+        }
         if let Some(gate) = &mut self.gate {
             gate.abandon_after_context_sync();
             gate.close()?;
@@ -247,8 +269,13 @@ impl Resource {
             native("cuMemFree_v2", &[self.scratch])?;
             self.scratch = 0;
         }
-        Ok(())
+        Ok(false)
     }
+}
+
+fn finish_ordered_resource(sync_hip: impl FnOnce() -> Answer, drain_fifo: impl FnOnce() -> Answer) -> Answer {
+    sync_hip()?;
+    drain_fifo()
 }
 
 fn ordered_stats() -> bool {
@@ -287,6 +314,10 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             super::native_vk::ordered_path(id != 0);
             return Ok(());
         }
+        relay::ORDERED_SAFETY => {
+            super::native_vk::ordered_safety(id, a, b, call.args[4], call.args[5], call.args[6]);
+            return Ok(());
+        }
         relay::ORDERED_ADMISSION => {
             super::native_vk::ordered_metric("ordered.admission", id != 0, a, b as i32, call.args[4], 0, call.args[5]);
             return Ok(());
@@ -314,15 +345,9 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
     let resource = resources.get_mut(&id).ok_or(INVALID_HANDLE)?;
     if current_context()? != resource.context { return Err(INVALID_CONTEXT); }
     if operation == relay::ORDERED_QUARANTINE {
-        let polls = resource.gate.as_ref().and_then(|gate| gate.poll_record(resource.epoch, true));
-        resource.pair.fail_external(polls);
+        resource.suspend_external("ordered.quarantine", FAILED);
         return Ok(());
     }
-    if resource.pair.external_failed() {
-        resource.pair.quarantine();
-        return Err(FAILED);
-    }
-    if operation == relay::CLOSE { resource.pair.drain_external()?; }
     let result = match operation {
         relay::SEED => {
             resource.seed_available = resource.pair.seed_input()?;
@@ -336,6 +361,7 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
             if resource.pair.lost() || stream_is_capturing(a as usize)? { resource.suspended = true; }
             if resource.suspended {
                 call.args[2] = 0;
+                call.args[4] = u64::from(resource.pair.lost());
                 return Ok(());
             }
             // A miss may restore a snapshot written by the preceding stream.
@@ -355,11 +381,32 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
         }
         relay::RETURN if resource.suspended || resource.pair.lost() => {
             call.args[4] = 0;
+            call.args[5] = u64::from(resource.pair.lost());
             Ok(())
         }
-        relay::UPLOAD | relay::ACQUIRE if resource.pair.lost() => Ok(()),
-        relay::UPLOAD => resource.upload(a, b),
-        relay::RETURN => resource.return_epoch(a, b != 0).map(|token| call.args[4] = u64::from(token)),
+        relay::UPLOAD | relay::ACQUIRE if resource.pair.lost() => {
+            call.args[4] = 1;
+            Ok(())
+        },
+        relay::UPLOAD => match resource.upload(a, b) {
+            Err(error) if resource.pair.used_external() && !resource.oracle => {
+                resource.log.record("ordered.resource_suspended", error, format_args!("resource={id} operation=upload"));
+                resource.suspend_external("ordered.resource_suspended", error);
+                call.args[4] = 1;
+                Ok(())
+            }
+            result => result,
+        },
+        relay::RETURN => match resource.return_epoch(a, b != 0) {
+            Err(error) if resource.pair.used_external() && !resource.oracle => {
+                resource.log.record("ordered.resource_suspended", error, format_args!("resource={id} operation=return"));
+                resource.suspend_external("ordered.resource_suspended", error);
+                call.args[4] = 0;
+                call.args[5] = 1;
+                Ok(())
+            }
+            result => result.map(|token| call.args[4] = u64::from(token)),
+        },
         relay::ACQUIRE => {
             resource.pair.track_external(resource.gate.as_ref().and_then(|gate| gate.poll_record(resource.epoch, true)))?;
             resource.pair.acquire(resource.epoch, a != 0)
@@ -371,7 +418,7 @@ unsafe fn operate(call: &mut unixlib::Call) -> Answer {
                 call.args[2] = 1;
                 Ok(())
             } else {
-                resource.close()
+                resource.close().map(|quarantined| call.args[2] = u64::from(quarantined))
             }
         }
         _ => Err(INVALID),
@@ -418,6 +465,18 @@ pub(crate) fn blocks_context_destroy(call: &unixlib::Call) -> bool {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn hip_sync_precedes_fifo_drain_and_drain_timeout_propagates() {
+        let synced = Cell::new(false);
+        let calls = Cell::new(0);
+        assert_eq!(finish_ordered_resource(
+            || { synced.set(true); Ok(()) },
+            || { assert!(synced.get()); calls.set(calls.get() + 1); Err(FAILED) },
+        ), Err(FAILED));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(finish_ordered_resource(|| Err(FAILED), || panic!("unsynchronized FIFO drain")), Err(FAILED));
+    }
 
     #[test]
     fn only_stream_or_per_thread_owner_changes_wait() {

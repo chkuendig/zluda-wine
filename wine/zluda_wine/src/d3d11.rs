@@ -51,7 +51,7 @@ pub mod vk {
     const SURFACE: Guid = Guid {a:0x5546cf8c,b:0x77e7,c:0x4341,d:[0xb0,0x5d,0x8d,0x4d,0x50,0x00,0xe7,0x7d]};
     const DEVICE1: Guid = Guid {a:0xe2ef5fa5,b:0xdc21,c:0x4af7,d:[0x90,0xc4,0xf6,0x7e,0xf6,0xa0,0x93,0x24]};
 
-    const ORDERED_SUBMISSION: Guid = Guid {a:0x8bb9b0d1,b:0x7145,c:0x4c37,d:[0xb1,0xac,0x97,0xd5,0x43,0x2c,0xc4,0x23]};
+    const ORDERED_SUBMISSION: Guid = Guid {a:0x8bb9b0d2,b:0x7145,c:0x4c37,d:[0xb1,0xac,0x97,0xd5,0x43,0x2c,0xc4,0x23]};
 
     #[repr(C)]
     pub struct ExternalBatch {
@@ -165,13 +165,17 @@ pub mod vk {
             invoke!(self.device.0,6,()->(),);
         }
 
-        pub unsafe fn enqueue(&self, batch: &ExternalBatch) -> i32 {
-            invoke!(self.ordered.0,11,(*const ExternalBatch)->i32,batch)
+        pub unsafe fn enqueue(&self, batch: &ExternalBatch, depth: &mut u32) -> i32 {
+            invoke!(self.ordered.0,11,(*const ExternalBatch,*mut u32)->i32,batch,depth)
         }
 
         pub unsafe fn submit_group<T>(&self, submit: impl FnOnce() -> T) -> T {
+            self.flush_producer();
+            self.with_queue_lock(submit)
+        }
+
+        pub unsafe fn with_queue_lock<T>(&self, submit: impl FnOnce() -> T) -> T {
             let device = self.device.0;
-            invoke!(device,6,()->(),);
             invoke!(device,7,()->(),);
             let result = submit();
             invoke!(device,8,()->(),);

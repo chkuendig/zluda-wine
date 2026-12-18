@@ -245,6 +245,21 @@ pub(super) unsafe fn end_batch() -> Answer {
 struct ExternalRef {
     state: Arc<WorkerState>,
     polls: PollRecord,
+    commands: usize,
+    interop: Interop,
+}
+
+impl ExternalRef {
+    fn failed(&self) -> bool {
+        self.state.failed.load(Ordering::Acquire)
+    }
+
+    fn fail(&self) {
+        self.state.external_failed.store(true, Ordering::Release);
+        self.state.failed.store(true, Ordering::Release);
+        // Pending references keep the mapped host words alive until retirement.
+        unsafe { self.polls.revoke(); }
+    }
 }
 
 struct ExternalUses {
@@ -253,18 +268,26 @@ struct ExternalUses {
 }
 
 impl ExternalUses {
-    fn healthy(&self) -> bool {
-        self.resources.iter().all(|resource| !resource.state.failed.load(Ordering::Acquire))
-    }
-
     fn fail(&self) {
-        for resource in &self.resources {
-            resource.state.external_failed.store(true, Ordering::Release);
-            resource.state.failed.store(true, Ordering::Release);
-            // Pending references keep the mapped host words alive until retirement.
-            unsafe { resource.polls.revoke(); }
+        for resource in &self.resources { resource.fail(); }
+    }
+}
+
+fn select_healthy<T: Copy>(uses: &ExternalUses, commands: &[T], selected: &mut Vec<T>) -> Interop {
+    let mut commands = commands;
+    let mut interop = Interop::default();
+    for resource in &uses.resources {
+        let (batch, rest) = commands.split_at(resource.commands);
+        commands = rest;
+        if resource.failed() {
+            resource.fail();
+        } else {
+            selected.extend_from_slice(batch);
+            interop.add(resource.interop);
         }
     }
+    debug_assert!(commands.is_empty());
+    interop
 }
 
 impl Drop for ExternalUses {
@@ -281,6 +304,9 @@ struct PreparedExternalBatch {
     batch: QueueBatch,
     _timelines: Box<[vk::TimelineSemaphoreSubmitInfo<'static>]>,
     submits: Box<[vk::SubmitInfo<'static>]>,
+    selected: Vec<vk::SubmitInfo<'static>>,
+    submitted_interop: Interop,
+    local_decline: bool,
     uses: ExternalUses,
     measure: bool,
     lock_wait_ns: u64,
@@ -311,7 +337,9 @@ impl PreparedExternalBatch {
             info.p_command_buffers = &entry.command;
             info.p_next = std::ptr::from_ref(timeline).cast();
         }
-        Self { batch, _timelines: timelines, submits, uses, measure, lock_wait_ns: 0, sequence: 0, service_ns: 0 }
+        let selected = Vec::with_capacity(submits.len());
+        Self { batch, _timelines: timelines, submits, selected, submitted_interop: Interop::default(),
+            local_decline: false, uses, measure, lock_wait_ns: 0, sequence: 0, service_ns: 0 }
     }
 }
 
@@ -347,18 +375,28 @@ pub(super) unsafe fn submit_external(pointer: usize, lock_wait_ns: u64) -> i32 {
     let prepared = &mut *(pointer as *mut PreparedExternalBatch);
     prepared.lock_wait_ns = lock_wait_ns;
     if prepared.measure { prepared.service_ns = realtime_ns(); }
-    if !prepared.uses.healthy() {
-        return vk::Result::ERROR_DEVICE_LOST.as_raw();
-    }
-    prepared.batch.device.queue_submit(prepared.batch.queue, &prepared.submits, vk::Fence::null())
+    let submits = if prepared.uses.resources.iter().any(ExternalRef::failed) {
+        // Each resource owns a contiguous release/marker or acquire span.
+        // Keep the healthy spans in their original order, without allocating.
+        prepared.submitted_interop = select_healthy(&prepared.uses, &prepared.submits, &mut prepared.selected);
+        if prepared.selected.is_empty() {
+            prepared.local_decline = true;
+            return crate::graphics_relay_protocol::ORDERED_DECLINED;
+        }
+        prepared.selected.as_slice()
+    } else {
+        prepared.submitted_interop = prepared.batch.interop;
+        &prepared.submits
+    };
+    prepared.batch.device.queue_submit(prepared.batch.queue, submits, vk::Fence::null())
         .map_or_else(vk::Result::as_raw, |()| 0)
 }
 
 pub(super) unsafe fn retire_external(pointer: usize, status: i32) {
     let prepared = Box::from_raw(pointer as *mut PreparedExternalBatch);
     if status == 0 {
-        record_interop(prepared.batch.interop);
-    } else {
+        record_interop(prepared.submitted_interop);
+    } else if !prepared.local_decline {
         prepared.uses.fail();
         log_default_event("ordered.quarantine", 0, 0, status);
     }
@@ -369,7 +407,7 @@ pub(super) unsafe fn retire_external(pointer: usize, status: i32) {
 }
 
 pub(super) fn ordered_path(active: bool) {
-    log_default_event(if active { "ordered.v1_active" } else { "ordered.stock_fallback" }, 0, 0, 0);
+    log_default_event(if active { "ordered.v2_active" } else { "ordered.stock_fallback" }, 0, 0, 0);
 }
 
 pub(super) fn ordered_metric(stage: &str, acquire: bool, elapsed_ns: u64, status: i32,
@@ -414,6 +452,14 @@ unsafe fn queue_commands<const N: usize>(vk: &NativeDevice, commands: [Submissio
                 device: vk.device.clone(), queue: vk.queue, commands: Vec::new(), interop: Interop::default(),
             });
             if batch.queue != vk.queue || batch.device.handle() != vk.device.handle() { return Err(INVALID); }
+            EXTERNAL_USES.with_borrow_mut(|uses| {
+                if let Some(uses) = uses {
+                    let resource = uses.resources.last_mut().ok_or(INVALID)?;
+                    resource.commands += N;
+                    resource.interop.add(interop);
+                }
+                Ok::<(), i32>(())
+            })?;
             batch.commands.extend(commands);
             batch.interop.add(interop);
             Ok(())
@@ -460,6 +506,7 @@ struct WorkerState {
     completed: AtomicU32,
     external_pending: AtomicU32,
     external_failed: AtomicBool,
+    external_used: AtomicBool,
 }
 
 fn finish_return(
@@ -473,20 +520,44 @@ fn finish_return(
     signal()
 }
 
+enum Notice {
+    Event(&'static str, u32, u32, i32),
+    Safety([u64; 6]),
+}
+
 // A blocked diagnostic sink must never delay the queue or the next timeline signal.
-fn log_default_event(stage: &'static str, epoch: u32, token: u32, status: i32) {
-    type Notice = (&'static str, u32, u32, i32);
+fn log_notice(notice: Notice) {
     static NOTICES: OnceLock<Option<mpsc::SyncSender<Notice>>> = OnceLock::new();
     let log = NOTICES.get_or_init(|| {
         let (send, receive) = mpsc::sync_channel::<Notice>(16);
         thread::Builder::new().name("zluda-vk-diagnostics".into()).spawn(move || {
-            for (stage, epoch, token, status) in receive {
-                let _ = writeln!(std::io::stderr().lock(),
-                    "zluda-wine graphics: {stage} epoch={epoch} token={token} status={status}");
+            for notice in receive {
+                let mut log = std::io::stderr().lock();
+                match notice {
+                    Notice::Event(stage, epoch, token, status) => {
+                        let _ = writeln!(log, "zluda-wine graphics: {stage} epoch={epoch} token={token} status={status}");
+                    }
+                    Notice::Safety([tick, wall, admissions, cap, fallback, depth]) => {
+                        let _ = writeln!(log, "zluda-wine graphics: ordered.safety tick_ms={tick} wall_ns={wall} admissions={admissions} cap_hits={cap} locked_fallbacks={fallback} max_depth={depth}");
+                    }
+                }
             }
         }).ok().map(|_| send)
     });
-    if let Some(log) = log { let _ = log.try_send((stage, epoch, token, status)); }
+    if let Some(log) = log { let _ = log.try_send(notice); }
+}
+
+fn log_default_event(stage: &'static str, epoch: u32, token: u32, status: i32) {
+    log_notice(Notice::Event(stage, epoch, token, status));
+}
+
+pub(super) fn ordered_failure(stage: &'static str, epoch: u32, status: i32) {
+    log_default_event(stage, epoch, 0, status);
+}
+
+pub(super) fn ordered_safety(tick_ms: u64, wall_ns: u64, admissions: u64,
+    cap_hits: u64, locked_fallbacks: u64, depth: u64) {
+    log_notice(Notice::Safety([tick_ms, wall_ns, admissions, cap_hits, locked_fallbacks, depth]));
 }
 
 struct Worker {
@@ -696,13 +767,19 @@ impl Pair {
                 let state = &self.worker.as_ref().ok_or(FAILED)?.state;
                 let polls = polls.ok_or(FAILED)?;
                 state.external_pending.fetch_add(1, Ordering::AcqRel);
-                uses.resources.push(ExternalRef { state: Arc::clone(state), polls });
+                state.external_used.store(true, Ordering::Relaxed);
+                uses.resources.push(ExternalRef { state: Arc::clone(state), polls,
+                    commands: 0, interop: Interop::default() });
             }
             Ok(())
         })
     }
 
-    pub(super) fn external_failed(&self) -> bool {
+    pub(super) fn used_external(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| worker.state.external_used.load(Ordering::Relaxed))
+    }
+
+    fn external_failed(&self) -> bool {
         self.worker.as_ref().is_some_and(|worker| worker.state.external_failed.load(Ordering::Acquire))
     }
 
@@ -829,7 +906,7 @@ impl Pair {
         }
     }
 
-    // The PE caller holds the public DXVK submission-queue lock for this call.
+    // The caller stages a sealed FIFO batch or holds the DXVK queue lock.
     pub(super) unsafe fn release(&mut self, epoch: u32) -> Result<bool, i32> {
         if self.lost() { return Ok(false); }
         if self.epoch.checked_add(1) != Some(epoch) || self.acquired != self.epoch {
@@ -1041,15 +1118,42 @@ mod tests {
         state.external_pending.store(1, Ordering::Release);
         let uses = ExternalUses { resources: vec![ExternalRef {
             state: Arc::clone(&state), polls: PollRecord::test_record(&revoked),
+            commands: 1, interop: Interop { maps: 1, bytes: 10 },
         }], acquire: true };
-        assert!(uses.healthy());
+        assert!(!uses.resources[0].failed());
         uses.fail();
-        assert!(!uses.healthy());
+        assert!(uses.resources[0].failed());
         assert!(state.external_failed.load(Ordering::Acquire));
         assert_eq!(state.external_pending.load(Ordering::Acquire), 1);
         assert_eq!(revoked.load(Ordering::Acquire), 1);
         drop(uses);
         assert_eq!(state.external_pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn ordered_decline_keeps_other_resource_spans_in_order() {
+        let states: Vec<_> = (0..3).map(|_| Arc::new(WorkerState::default())).collect();
+        let revocations = [const { AtomicU32::new(0) }; 3];
+        let uses = ExternalUses {
+            resources: states.iter().zip(&revocations).map(|(state, revocation)| {
+                state.external_pending.store(1, Ordering::Relaxed);
+                ExternalRef { state: Arc::clone(state), polls: PollRecord::test_record(revocation),
+                    commands: 2, interop: Interop { maps: 1, bytes: 10 } }
+            }).collect(),
+            acquire: false,
+        };
+        states[1].failed.store(true, Ordering::Release);
+        let mut selected = Vec::with_capacity(6);
+        let interop = select_healthy(&uses, &[1, 2, 3, 4, 5, 6], &mut selected);
+        assert_eq!(selected, [1, 2, 5, 6]);
+        assert_eq!(interop, Interop { maps: 2, bytes: 20 });
+        assert_eq!(revocations.iter().map(|v| v.load(Ordering::Acquire)).collect::<Vec<_>>(), [0, 1, 0]);
+        for state in &states { state.failed.store(true, Ordering::Release); }
+        selected.clear();
+        assert_eq!(select_healthy(&uses, &[1, 2, 3, 4, 5, 6], &mut selected), Interop::default());
+        assert!(selected.is_empty());
+        drop(uses);
+        assert!(states.iter().all(|state| state.external_pending.load(Ordering::Acquire) == 0));
     }
 
     #[test]
