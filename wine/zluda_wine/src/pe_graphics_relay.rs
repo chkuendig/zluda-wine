@@ -216,7 +216,7 @@ pub(super) unsafe fn transfer_batch(resources: &[&super::Resource], stream: CUst
     };
     let oracle = oracle();
     let oversized = !relay::permits_ordered_batch(resources.len());
-    let mut groups = std::collections::BTreeMap::<usize, Vec<_>>::new();
+    let mut groups = std::collections::BTreeMap::<(usize, bool), Vec<_>>::new();
     for t in resources {
         let resource = t.shared.as_ref().ok_or(CUerror::INVALID_HANDLE)?;
         let publish = u64::from(t.flags != 1);
